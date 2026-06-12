@@ -1,0 +1,9 @@
+﻿LBView 发布版使用说明
+
+1. 直接运行 LBView.exe。
+2. 串口：需要 Windows 能识别对应 USB 转串口芯片；如果设备管理器里没有 COM 口，请安装对应串口芯片驱动。
+3. RTT / FreeRTOS：程序已内置 JLinkARM.dll，通常不需要手动填写 DLL 路径。
+4. 如果另一台电脑第一次插 J-Link 后无法识别，请右键管理员运行：resources\jlink\USBDriver\InstDrivers.exe
+5. 逻辑分析仪：程序已内置 sigrok-cli 和 Zadig。如果无法扫描设备，请在软件里点“安装驱动”，或运行：resources\sigrok-cli\zadig.exe
+
+注意：J-Link 和逻辑分析仪这类 USB 内核驱动必须由 Windows 安装一次，不能只靠复制 DLL 完全替代。
