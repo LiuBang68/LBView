@@ -1,0 +1,5 @@
+h
+loadbin D:/Keil5/MDK/LBView/firmware/LBView_F103_Test/build/firmware.bin, 0x08000000
+r
+g
+qc

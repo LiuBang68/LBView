@@ -1,0 +1,14 @@
+# 构建与临时输出
+qt/build/
+firmware/**/build/
+dist/
+tmp/
+.workbuddy/
+node_modules/
+release/*
+!release/LBView-1.0.0-win64.zip
+!release/LBView-1.0.0-win64.zip.sha256
+
+# 系统文件
+.DS_Store
+Thumbs.db
