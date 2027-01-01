@@ -1274,6 +1274,49 @@ int main(int argc, char *argv[])
               csv.left(80).replace(QLatin1Char('\n'), QLatin1Char('|')));
     }
 
+    // ===== 跳变表位并行构建优化 =====
+    {
+        LogicManager lm;
+        lm.setPersistConfig(false);
+        lm.setSampleRateIndex(6);
+        QByteArray small(4097, 0);
+        quint32 seed = 0x12345678u;
+        for (int i = 0; i < small.size(); ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            small[i] = static_cast<char>(seed >> 24);
+        }
+        lm.loadRawData(small);
+        bool same = true;
+        for (int ch = 0; ch < 8; ++ch) {
+            QVector<quint32> ref;
+            bool prev = ((static_cast<quint8>(small.at(0)) >> ch) & 1) != 0;
+            const bool init = prev;
+            for (int i = 1; i < small.size(); ++i) {
+                const bool cur = ((static_cast<quint8>(small.at(i)) >> ch) & 1) != 0;
+                if (cur != prev)
+                    ref.append(static_cast<quint32>(i));
+                prev = cur;
+            }
+            if (lm.initialBit(ch) != init || lm.edges(ch) != ref)
+                same = false;
+        }
+        check(QStringLiteral("跳变表：位并行构建与逐样本结果一致"), same,
+              QStringLiteral("edges=%1").arg(lm.edges(0).size()));
+
+        QByteArray big(4 * 1024 * 1024, 0);
+        for (int i = 0; i < big.size(); ++i)
+            big[i] = static_cast<char>(i & 0xFF);
+        QElapsedTimer t;
+        t.start();
+        lm.loadRawData(big);
+        const qint64 elapsedMs = t.elapsed();
+        QTextStream(stdout) << "  [BENCH] 4MB 样本构建跳变表+解码: " << elapsedMs << " ms\n";
+        check(QStringLiteral("跳变表：4MB 样本载入（构建跳变表+解码）耗时"),
+              elapsedMs < 400 && lm.sampleCount() == quint64(big.size())
+                  && lm.edges(0).size() == big.size() - 1,
+              QStringLiteral("%1 ms，e0=%2 e7=%3").arg(elapsedMs).arg(lm.edges(0).size()).arg(lm.edges(7).size()));
+    }
+
     // ===== 悬停自动测量（logicmeasure）=====
     {
         const QVector<quint32> edges50 = {100, 300, 500, 700}; // 1MHz 下高 200us / 低 200us

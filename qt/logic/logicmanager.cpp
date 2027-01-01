@@ -1,4 +1,5 @@
 #include "logicmanager.h"
+#include "fx2lafwusb.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -10,6 +11,7 @@
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -149,6 +151,37 @@ QByteArray stripTrailer(QByteArray buf)
     else if (buf.endsWith("FRAME-BEGIN\n"))
         buf.chop(12);
     return buf;
+}
+
+// 把 n 个采样字节追加到各通道跳变表（prev 为紧邻前一个样本；base 为这段采样在整段数据中的起始下标）
+// 8 字节一组用 64 位字比较一次得出所有跳变位，再用 ctz 只遍历真正发生跳变的通道
+inline void appendEdgesForSamples(const quint8 *p, int n, quint32 base, quint8 prev, QVector<quint32> edges[8])
+{
+    int i = 0;
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+    while (i + 8 <= n) {
+        quint64 cur;
+        memcpy(&cur, p + i, sizeof(cur));
+        // 每个字节与前一个字节异或：高 7 字节来自 cur << 8，最低字节来自 prev
+        quint64 diff = cur ^ ((cur << 8) | quint64(prev));
+        while (diff) {
+            const int bit = __builtin_ctzll(diff);
+            edges[bit & 7].append(base + quint32(i) + quint32(bit >> 3));
+            diff &= diff - 1;
+        }
+        prev = p[i + 7];
+        i += 8;
+    }
+#endif
+    for (; i < n; ++i) {
+        quint8 diff = p[i] ^ prev;
+        prev = p[i];
+        while (diff) {
+            const int bit = __builtin_ctz(diff);
+            edges[bit].append(base + quint32(i));
+            diff = static_cast<quint8>(diff & (diff - 1));
+        }
+    }
 }
 
 void setLevel(QByteArray &buf, int ch, int from, int to, int level)
@@ -353,6 +386,11 @@ LogicManager::LogicManager(QObject *parent)
 
 LogicManager::~LogicManager()
 {
+    if (m_usbThread) {
+        m_usbThread->requestStop();
+        m_usbThread->wait(2000);
+        m_usbThread = nullptr;
+    }
     if (m_process && m_process->state() != QProcess::NotRunning) {
         m_process->kill();
         m_process->waitForFinished(1000);
@@ -1270,13 +1308,28 @@ void LogicManager::scan()
     if (m_scanning || m_capturing)
         return;
 
+    // 优先走 WinUSB 直连：本地枚举 FX2 设备（无需启动 sigrok-cli，也不触发固件重传）
+    if (!qEnvironmentVariableIsSet("LBVIEW_NO_DIRECT_USB")) {
+        const QList<Fx2DeviceInfo> direct = Fx2LafwUsb::enumerate();
+        if (!direct.isEmpty()) {
+            m_scanning = false;
+            m_deviceFound = true;
+            m_deviceText = QStringLiteral("%1（USB 直连）").arg(direct.first().name());
+            if (!m_demo && (m_statusText.isEmpty() || m_statusText.startsWith(QStringLiteral("未检测到"))))
+                setStatus(QStringLiteral("设备就绪（USB 直连）"));
+            emit deviceChanged();
+            emit stateChanged();
+            return;
+        }
+    }
+
     const QString exe = sigrokPath();
     if (exe.isEmpty()) {
         m_deviceFound = false;
-        m_deviceText = QStringLiteral("未找到 sigrok-cli.exe（tools/sigrok-cli）");
+        m_deviceText = QStringLiteral("未检测到可直连设备，也未找到 sigrok-cli.exe（tools/sigrok-cli）");
         emit deviceChanged();
         if (!m_demo)
-            setStatus(QStringLiteral("未找到 sigrok-cli.exe，请检查 tools/sigrok-cli 目录"));
+            setStatus(QStringLiteral("未检测到逻辑分析仪，请检查 USB 连接与驱动（WinUSB）"));
         return;
     }
 
@@ -1356,11 +1409,172 @@ void LogicManager::toggleContinuous()
 
 void LogicManager::stopCapture()
 {
-    if (!m_capturing || !m_process)
+    if (!m_capturing)
         return;
     m_stopping = true;
     setStatus(QStringLiteral("正在停止采集..."));
-    m_process->kill();
+    if (m_directCapture && m_usbThread) {
+        m_usbThread->requestStop();
+        return;
+    }
+    if (m_process)
+        m_process->kill();
+}
+
+bool LogicManager::tryStartDirectCapture(bool continuous, bool streamTriggered)
+{
+    if (qEnvironmentVariableIsSet("LBVIEW_NO_DIRECT_USB"))
+        return false;
+    const auto devices = Fx2LafwUsb::enumerate();
+    if (devices.isEmpty())
+        return false;
+
+    // 先探测一次能否用 WinUSB 打开（驱动不是 WinUSB 时交回 sigrok-cli 兜底）
+    {
+        Fx2LafwUsb probe;
+        if (!probe.open(devices.first().path))
+            return false;
+        probe.close();
+    }
+
+    Fx2CaptureThread::Config cfg;
+    cfg.vid = devices.first().vid;
+    cfg.pid = devices.first().pid;
+    cfg.sampleRate = sampleRate();
+    if (!continuous && !streamTriggered)
+        cfg.limitSamples = qMax<qint64>(1, qRound64(sampleRate() * captureTimeMs() / 1000.0));
+    cfg.firmwareDir = Fx2LafwUsb::firmwareDir();
+    cfg.firmwareName = devices.first().firmware;
+
+    auto *thread = new Fx2CaptureThread(cfg, this);
+    m_usbThread = thread;
+    m_directCapture = true;
+    m_directFirmwareUploaded = false;
+    connect(thread, &Fx2CaptureThread::chunkReady, this, &LogicManager::onDirectChunk, Qt::QueuedConnection);
+    connect(thread, &Fx2CaptureThread::captureStarted, this, &LogicManager::onDirectStarted, Qt::QueuedConnection);
+    connect(thread, &QThread::finished, this, &LogicManager::onDirectFinished, Qt::QueuedConnection);
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    thread->start();
+    return true;
+}
+
+void LogicManager::onDirectStarted(bool firmwareUploaded)
+{
+    m_directFirmwareUploaded = firmwareUploaded;
+    if (firmwareUploaded)
+        qInfo() << "fx2lafw 固件已通过 WinUSB 直连上传";
+}
+
+void LogicManager::onDirectChunk(const QByteArray &chunk)
+{
+    if (!m_directCapture || chunk.isEmpty())
+        return;
+    if (m_triggerStream) {
+        if (m_data.size() + chunk.size() > kMaxContinuousSamples) {
+            stopCapture();
+            return;
+        }
+        appendChunk(chunk);
+        ++m_dataVersion;
+        emit dataChanged();
+        scheduleDecode();
+        checkSoftwareTrigger();
+    } else if (m_continuous) {
+        appendData(chunk);
+        scheduleDecode();
+    } else {
+        m_captureBuffer += chunk;
+    }
+}
+
+void LogicManager::onDirectFinished()
+{
+    Fx2CaptureThread *thread = m_usbThread;
+    if (!thread)
+        return;
+    const QString errText = thread->errorText().trimmed();
+    if (!errText.isEmpty())
+        qWarning("fx2lafw 直连采集结束：%s", qPrintable(errText));
+    m_usbThread = nullptr;
+    m_directCapture = false;
+
+    const bool wasContinuous = m_continuous;
+    const bool wasStopping = m_stopping;
+    const bool wasTriggerStream = m_triggerStream;
+    const bool triggerFired = m_triggerFired;
+    const qint64 triggerAt = m_triggerSample;
+    const qint64 triggerPre = m_triggerPreSamples;
+    const qint64 triggerPost = m_triggerPostSamples;
+    m_capturing = false;
+    m_continuous = false;
+    m_triggerStream = false;
+    m_triggerFired = false;
+    m_triggerKillSent = false;
+    m_stopping = false;
+    m_decodeTimer.stop();
+
+    if (wasTriggerStream) {
+        if (triggerFired && triggerAt >= 0) {
+            const qint64 endWant = qMin<qint64>(triggerAt + triggerPost, m_data.size());
+            const qint64 startWant = qMax<qint64>(0, triggerAt - triggerPre);
+            const qint64 endClamped = qMax<qint64>(startWant, endWant);
+            m_data = m_data.mid(int(startWant), int(endClamped - startWant));
+            rebuildEdges();
+            ++m_dataVersion;
+            emit dataReset();
+            emit dataChanged();
+            decode();
+            setStatus(QStringLiteral("触发采集完成（直连） · D%1 · 预触发 %2% · %3 样本 · %4 ms")
+                          .arg(m_triggerChannel)
+                          .arg(triggerPre * 100 / qMax<qint64>(1, triggerPre + triggerPost))
+                          .arg(sampleCount())
+                          .arg(durationMs(), 0, 'f', 2));
+        } else if (m_data.isEmpty()) {
+            setStatus(QStringLiteral("采集失败：%1").arg(errText.isEmpty() ? QStringLiteral("未收到数据，请检查设备连接") : errText));
+        } else {
+            rebuildEdges();
+            ++m_dataVersion;
+            emit dataReset();
+            emit dataChanged();
+            decode();
+            setStatus(QStringLiteral("%1 · 未触发 · %2 样本 · %3 ms（直连）")
+                          .arg(wasStopping ? QStringLiteral("已停止采集") : QStringLiteral("采集结束"))
+                          .arg(sampleCount())
+                          .arg(durationMs(), 0, 'f', 2));
+        }
+    } else if (wasContinuous) {
+        decode();
+        if (m_data.isEmpty()) {
+            setStatus(QStringLiteral("采集失败：%1").arg(errText.isEmpty() ? QStringLiteral("未收到数据，请检查设备连接") : errText));
+        } else if (!errText.isEmpty()) {
+            setStatus(QStringLiteral("采集中断（直连） · %1 样本 · %2 ms")
+                          .arg(sampleCount())
+                          .arg(durationMs(), 0, 'f', 2));
+        } else {
+            setStatus(QStringLiteral("%1 · %2 样本 · %3 ms（直连）")
+                          .arg(wasStopping ? QStringLiteral("已停止采集") : QStringLiteral("连续采集已停止"))
+                          .arg(sampleCount())
+                          .arg(durationMs(), 0, 'f', 2));
+        }
+    } else {
+        const QByteArray buf = m_captureBuffer;
+        m_captureBuffer.clear();
+        if (!buf.isEmpty()) {
+            setData(buf);
+            decode();
+            setStatus(!errText.isEmpty()
+                          ? QStringLiteral("采集不完整（直连） · %1 样本 · %2 ms")
+                                .arg(sampleCount()).arg(durationMs(), 0, 'f', 2)
+                          : QStringLiteral("%1 · %2 样本 · %3 ms（直连）")
+                                .arg(wasStopping ? QStringLiteral("已停止采集") : QStringLiteral("采集完成"))
+                                .arg(sampleCount())
+                                .arg(durationMs(), 0, 'f', 2));
+        } else {
+            setStatus(QStringLiteral("采集失败：%1").arg(errText.isEmpty() ? QStringLiteral("未收到数据，请检查设备连接") : errText));
+        }
+    }
+    emit stateChanged();
+    emit configChanged();
 }
 
 void LogicManager::beginCapture(int mode)
@@ -1374,34 +1588,6 @@ void LogicManager::beginCapture(int mode)
         m_triggerChannel = 0;
     // 触发采样用软件预触发：跑连续流，本地检测触发边沿，再按比例裁剪触发点前后样本
     const bool streamTriggered = triggered && m_triggerChannel >= 0 && m_triggerChannel <= 7;
-    const QString exe = sigrokPath();
-    if (exe.isEmpty()) {
-        setStatus(QStringLiteral("未找到 sigrok-cli.exe，请检查 tools/sigrok-cli 目录"));
-        return;
-    }
-
-    if (!m_process) {
-        m_process = new QProcess(this);
-#ifdef Q_OS_WIN
-        m_process->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
-            args->flags |= CREATE_NO_WINDOW;
-        });
-#endif
-        connect(m_process, &QProcess::readyReadStandardOutput, this, &LogicManager::onCaptureReadyRead);
-        connect(m_process, &QProcess::readyReadStandardError, this, &LogicManager::onCaptureErrorReady);
-        connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
-                this, &LogicManager::onCaptureFinished);
-    }
-    m_process->setWorkingDirectory(QFileInfo(exe).absolutePath());
-
-    QStringList args;
-    args << QStringLiteral("--driver=fx2lafw")
-         << QStringLiteral("--config=samplerate=%1").arg(kRateConfigs.value(m_sampleRateIndex))
-         << QStringLiteral("-O") << QStringLiteral("binary");
-    if (continuous || streamTriggered)
-        args << QStringLiteral("--continuous");
-    else
-        args << QStringLiteral("--time") << QString::number(kCaptureTimesMs.value(m_captureTimeIndex));
 
     m_demo = false;
     m_captureBuffer.clear();
@@ -1437,10 +1623,48 @@ void LogicManager::beginCapture(int mode)
     emit stateChanged();
     emit configChanged();
 
+    // 优先使用 WinUSB 直连（无需 sigrok-cli 子进程）
+    if (tryStartDirectCapture(continuous, streamTriggered))
+        return;
+
+    const QString exe = sigrokPath();
+    if (exe.isEmpty()) {
+        m_capturing = false;
+        m_continuous = false;
+        m_triggerStream = false;
+        setStatus(QStringLiteral("采集失败：未检测到 USB 直连设备，且未找到 sigrok-cli.exe（tools/sigrok-cli）"));
+        emit stateChanged();
+        return;
+    }
+
+    if (!m_process) {
+        m_process = new QProcess(this);
+#ifdef Q_OS_WIN
+        m_process->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+            args->flags |= CREATE_NO_WINDOW;
+        });
+#endif
+        connect(m_process, &QProcess::readyReadStandardOutput, this, &LogicManager::onCaptureReadyRead);
+        connect(m_process, &QProcess::readyReadStandardError, this, &LogicManager::onCaptureErrorReady);
+        connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                this, &LogicManager::onCaptureFinished);
+    }
+    m_process->setWorkingDirectory(QFileInfo(exe).absolutePath());
+
+    QStringList args;
+    args << QStringLiteral("--driver=fx2lafw")
+         << QStringLiteral("--config=samplerate=%1").arg(kRateConfigs.value(m_sampleRateIndex))
+         << QStringLiteral("-O") << QStringLiteral("binary");
+    if (continuous || streamTriggered)
+        args << QStringLiteral("--continuous");
+    else
+        args << QStringLiteral("--time") << QString::number(kCaptureTimesMs.value(m_captureTimeIndex));
+
     m_process->start(exe, args, QIODevice::ReadOnly);
     if (!m_process->waitForStarted(3000)) {
         m_capturing = false;
         m_continuous = false;
+        m_triggerStream = false;
         setStatus(QStringLiteral("启动采集失败：%1").arg(m_process->errorString()));
         emit stateChanged();
     }
@@ -1494,10 +1718,18 @@ void LogicManager::checkSoftwareTrigger()
         }
     }
     if (!m_triggerFired) {
-        // 未触发时仅保留最近 preSamples 个样本，长等待也不会占用大量内存
-        if (qint64(m_data.size()) > m_triggerPreSamples) {
-            const qint64 drop = qint64(m_data.size()) - m_triggerPreSamples;
-            m_data.remove(0, int(drop));
+        // 未触发时只保留最近的预触发样本：
+        // 超过 2 倍预触发量才批量丢弃一次（而不是每来一个数据块就裁剪+重建），
+        // 长等待时既不会占用大量内存，也不会把 CPU 花在反复重建跳变表上。
+        if (m_triggerPreSamples <= 0) {
+            if (m_data.size() >= 65536) {
+                m_data.clear();
+                rebuildEdges();
+                m_triggerEdgeCursor = 0;
+            }
+        } else if (qint64(m_data.size()) > m_triggerPreSamples * 2) {
+            const int keep = int(m_triggerPreSamples);
+            m_data.remove(0, m_data.size() - keep);
             rebuildEdges();
             m_triggerEdgeCursor = m_edges[m_triggerChannel].size();
         }
@@ -1506,7 +1738,9 @@ void LogicManager::checkSoftwareTrigger()
     if (m_triggerFired && m_triggerSample >= 0 && !m_triggerKillSent
             && qint64(m_data.size()) >= m_triggerSample + m_triggerPostSamples) {
         m_triggerKillSent = true;
-        if (m_process)
+        if (m_directCapture && m_usbThread)
+            m_usbThread->requestStop();
+        else if (m_process)
             m_process->kill();
     }
 }
@@ -1674,68 +1908,39 @@ void LogicManager::rebuildEdges()
 {
     for (int ch = 0; ch < 8; ++ch)
         m_edges[ch].clear();
-    if (m_data.isEmpty()) {
+    const int n = m_data.size();
+    if (n <= 0) {
         for (int ch = 0; ch < 8; ++ch)
             m_initial[ch] = false;
         return;
     }
-    const quint8 first = static_cast<quint8>(m_data.at(0));
+    const quint8 *p = reinterpret_cast<const quint8 *>(m_data.constData());
+    const quint8 first = p[0];
     for (int ch = 0; ch < 8; ++ch)
         m_initial[ch] = ((first >> ch) & 1) != 0;
-    quint8 prev = first;
-    const int n = m_data.size();
-    for (int i = 1; i < n; ++i) {
-        const quint8 cur = static_cast<quint8>(m_data.at(i));
-        const quint8 diff = cur ^ prev;
-        if (diff) {
-            for (int ch = 0; ch < 8; ++ch) {
-                if (diff & (1u << ch))
-                    m_edges[ch].append(static_cast<quint32>(i));
-            }
-        }
-        prev = cur;
-    }
+    appendEdgesForSamples(p + 1, n - 1, 1u, first, m_edges);
 }
 
 void LogicManager::appendChunk(const QByteArray &chunk)
 {
     if (chunk.isEmpty())
         return;
+    const quint8 *p = reinterpret_cast<const quint8 *>(chunk.constData());
+    const int n = chunk.size();
     if (m_data.isEmpty()) {
-        const quint8 first = static_cast<quint8>(chunk.at(0));
+        const quint8 first = p[0];
         for (int ch = 0; ch < 8; ++ch) {
             m_initial[ch] = ((first >> ch) & 1) != 0;
             m_edges[ch].clear();
         }
         m_data = chunk;
-        quint8 prev = first;
-        for (int i = 1; i < chunk.size(); ++i) {
-            const quint8 cur = static_cast<quint8>(chunk.at(i));
-            const quint8 diff = cur ^ prev;
-            if (diff) {
-                for (int ch = 0; ch < 8; ++ch) {
-                    if (diff & (1u << ch))
-                        m_edges[ch].append(static_cast<quint32>(i));
-                }
-            }
-            prev = cur;
-        }
+        appendEdgesForSamples(p + 1, n - 1, 1u, first, m_edges);
         return;
     }
-    const int base = m_data.size();
-    quint8 prev = static_cast<quint8>(m_data.at(base - 1));
+    const quint32 base = static_cast<quint32>(m_data.size());
+    const quint8 prev = static_cast<quint8>(m_data.at(m_data.size() - 1));
     m_data.append(chunk);
-    for (int i = 0; i < chunk.size(); ++i) {
-        const quint8 cur = static_cast<quint8>(chunk.at(i));
-        const quint8 diff = cur ^ prev;
-        if (diff) {
-            for (int ch = 0; ch < 8; ++ch) {
-                if (diff & (1u << ch))
-                    m_edges[ch].append(static_cast<quint32>(base + i));
-            }
-        }
-        prev = cur;
-    }
+    appendEdgesForSamples(p, n, base, prev, m_edges);
 }
 
 void LogicManager::appendData(const QByteArray &chunk)
@@ -1753,7 +1958,10 @@ void LogicManager::appendData(const QByteArray &chunk)
     emit dataChanged();
     if (overflow) {
         m_stopping = true;
-        m_process->kill();
+        if (m_directCapture && m_usbThread)
+            m_usbThread->requestStop();
+        else if (m_process)
+            m_process->kill();
     }
 }
 

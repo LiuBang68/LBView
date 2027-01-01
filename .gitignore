@@ -1,14 +1,20 @@
-# 构建与临时输出
+# 构建输出
 qt/build/
-firmware/**/build/
+build/
 dist/
 tmp/
-.workbuddy/
-node_modules/
-release/*
-!release/LBView-1.0.0-win64.zip
-!release/LBView-1.0.0-win64.zip.sha256
+release/
 
-# 系统文件
+# IDE / 用户配置
+*.user
+*.user.*
+CMakeLists.txt.user
+.vscode/
+.idea/
+
+# 系统与工具
 .DS_Store
 Thumbs.db
+*.obj
+*.o
+*.exe.bak

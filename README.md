@@ -4,7 +4,7 @@ Qt 6.8.3 + QML + C++20 的嵌入式调试工具（旧 Electron 版保留在 git 
 
 ## 下载
 
-- Windows x64 便携版（解压即用，无需安装 Qt）：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) ｜ [Gitee `release/` 目录](https://gitee.com/Liu-Bang68/LBView_Tool/tree/master/release)
+- Windows x64 便携版（解压即用，无需安装 Qt）：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) ｜ [Gitee 发行版](https://gitee.com/Liu-Bang68/LBView_Tool/releases)
 - 源码：[GitHub](https://github.com/LiuBang68/LBView) ｜ [Gitee](https://gitee.com/Liu-Bang68/LBView_Tool)
 
 ## 当前进度
@@ -26,7 +26,7 @@ Qt 6.8.3 + QML + C++20 的嵌入式调试工具（旧 Electron 版保留在 git 
 - [x] 设置持久化：主题、窗口位置尺寸、多串口会话配置、显示/发送选项、协议配置、预设指令、发送历史、各页面配置与面板尺寸
 - [x] RTT 打印页：64 位 `JLink_x64.dll` 动态加载、目标芯片选择（默认 STM32F103C8T6）、SWD/JTAG、速度、自动检测/多通道、UTF-8/GBK、搜索范围、连接/断开、暂停、清空、保存日志、下行发送、日志级别着色、演示模式；日志支持 ANSI 彩色渲染；**会话保存 / 离线打开**（`.lbrtt`，保留通道、时间戳、级别与文本，离线状态禁止下行发送）
 - [x] FreeRTOS/SystemView 页：通过 J-Link RTT 通道采集 SystemView 事件流，任务详情（栈/优先级/激活次数/运行时间/CPU 占用）、可拖拽缩放的时间轴、增量事件列表（取消自动滚动后保持当前位置）、导出 CSV、暂停、自动滚动/跟随、演示模式；**会话保存 / 离线打开**（`.lbsv`，保存 CPU 频率与原始事件流，离线重建任务/时间轴/事件列表）
-- [x] 逻辑分析仪页：fx2lafw（Saleae 兼容）8 通道显示、自绘波形（滚轮缩放/拖拽平移/双击自适应/悬停读数）、UART（UTF-8/GBK/HEX、8 种帧格式）、I2C、SPI（模式 0–3 可选）、1-Wire、**Modbus RTU**（静默分帧 + CRC16）、**CAN 2.0**（125k–1Mbps、标准/扩展帧、位填充、CRC-15、远程帧）、**LIN**（Break 分帧、0x55 同步、PID 校验、经典/增强校验和）、**I2S**（WS/BCLK/SD，16/24/32 位，标准 I2S/左对齐）、**JTAG**（TCK/TMS/TDI/TDO TAP 状态机、IR/DR 移位）、**SWD**（SWCLK/SWDIO 请求/ACK/32 位数据）、**DMX512**（250 kbps、Break 分帧、起始码+时隙）、**SMBus**（SDA/SCL 事务汇总 + PEC CRC-8）、**HDLC/PPP**（0x7E 定界/0x7D 转义/PPP FCS）、**MIDI**（31250 bps，Note/CC/Program/Bend 等）解码、解码色块叠加、解码列表搜索/点击跳转、导出 CSV、演示模式
+- [x] 逻辑分析仪页：**WinUSB 直连 fx2lafw 采集**（直接操作 USB 设备，无需 sigrok-cli 子进程；自动识别/上传固件、多笔异步 bulk 传输、开箱即用的 10 个常用 FX2 设备预设；Windows 上仍保留 sigrok-cli 作为兜底）、fx2lafw（Saleae 兼容）8 通道显示、自绘波形（滚轮缩放/拖拽平移/双击自适应/悬停读数）、UART（UTF-8/GBK/HEX、8 种帧格式）、I2C、SPI（模式 0–3 可选）、1-Wire、**Modbus RTU**（静默分帧 + CRC16）、**CAN 2.0**（125k–1Mbps、标准/扩展帧、位填充、CRC-15、远程帧）、**LIN**（Break 分帧、0x55 同步、PID 校验、经典/增强校验和）、**I2S**（WS/BCLK/SD，16/24/32 位，标准 I2S/左对齐）、**JTAG**（TCK/TMS/TDI/TDO TAP 状态机、IR/DR 移位）、**SWD**（SWCLK/SWDIO 请求/ACK/32 位数据）、**DMX512**（250 kbps、Break 分帧、起始码+时隙）、**SMBus**（SDA/SCL 事务汇总 + PEC CRC-8）、**HDLC/PPP**（0x7E 定界/0x7D 转义/PPP FCS）、**MIDI**（31250 bps，Note/CC/Program/Bend 等）解码、解码色块叠加、解码列表搜索/点击跳转、导出 CSV、演示模式
   - 左侧配置（自上而下）：设备状态 / 显示通道（D0–D7，点击即时在右侧增删通道行，未开始采集也显示通道）/ 采样率 / 采集模式（三选一：采样时间、连续采集、触发采样）/ 启动或停止采集。选择哪个模式才显示对应设置：采样时间→采集时间；连续采集→无需时间；触发采样→触发通道 + 触发边沿（上升沿 / 下降沿）+ 触发位置（预触发 0% / 25% / 50% / 75%）
   - 通道行布局：默认行高 = 八个通道同时铺满波形区时单个通道的高度，通道行从波形区最顶端紧贴标尺依次排列、最后一个通道紧贴底部，上下不留空隙；在某通道左侧标签区上下拖动只调整该通道行高（持久化到 `logic/waveRowHeights`），双击该通道标签恢复默认；右上角“自适应”让当前显示的通道平分铺满波形区（`logic/waveRowFit`）
   - 通道解码：右键通道行，在“解码格式”**下拉框**选择 无 / UART / I2C / SPI / 1-Wire（便于以后扩展更多协议），只有选中对应格式才展开其设置——UART 显示波特率/帧格式（8N1/8E1/8O1/8N2/7E1/7O1/7N2/5N1）/字符编码，I2C 显示 SDA/SCL 角色下拉框，SPI 显示 CLK/MOSI/MISO/CS 角色下拉框，1-Wire 显示说明
@@ -37,7 +37,7 @@ Qt 6.8.3 + QML + C++20 的嵌入式调试工具（旧 Electron 版保留在 git 
   - 通道操作：在通道标签区上下拖动只调整该通道行高，双击恢复默认；单击标签选中该通道
   - 顶部工具栏：自适应（通道铺满波形区）、添加/清除标线、清空、导出 CSV；时间轴缩放控件位于波形区右下角
   - 悬停自动测量（Logic 2 风格）：鼠标停在通道行上时，波形顶部/底部分别用括号标出**当前电平脉宽**与**周期**，右侧信息卡显示 `Duty`（占空比）、`Freq`（频率）、`width⁻¹`（当前脉宽倒数）、当前电平、已持续时间、本电平持续与距离下一周期的时间；恒定电平通道显示“恒定高/低（无跳变）”与 N/A
-- [x] CLI 扩展：`logic`（sigrok 实时采集 + 离线采样解码，支持 UART/I2C/SPI/1-Wire/Modbus/CAN/LIN/I2S/JTAG/SWD/DMX/SMBus/HDLC/MIDI，可选 JSON 输出）、`sv`（SystemView 会话/原始流离线解析，任务统计 + 可选事件列表/JSON、内置 `--demo`）、`rtt`（`.lbrtt` 会话导出为文本/JSON，可按通道过滤）
+- [x] CLI 扩展：`logic`（实时采集优先 WinUSB 直连，离线采样解码，支持 UART/I2C/SPI/1-Wire/Modbus/CAN/LIN/I2S/JTAG/SWD/DMX/SMBus/HDLC/MIDI，可选 JSON 输出）、`sv`（SystemView 会话/原始流离线解析，任务统计 + 可选事件列表/JSON、内置 `--demo`）、`rtt`（`.lbrtt` 会话导出为文本/JSON，可按通道过滤）
 - [x] FreeRTOS 页整页滚动：窗口较矮时右侧内容（时间轴 / 任务详情 / 事件列表）可上下滚动；任务详情与事件列表列宽按面板宽度比例分配并铺满整行，表头与单元格居中对齐
 
 ## 目录结构
@@ -51,15 +51,15 @@ LBView/
 │  ├─ protocol/                协议解析：自定义帧 / Modbus RTU / ASCII / 自定义脚本（QJSEngine 插件）、帧列表模型
 │  ├─ plot/                    数据绘图：FireWater/JustFloat/RawData 协议引擎、波形绘制控件 PlotView
 │  ├─ rtt/                     RTT / FreeRTOS：JLink 动态加载、RTT 日志模型与会话、SystemView 解析、FreeRTOS 时间轴
-│  ├─ logic/                   逻辑分析仪：sigrok-cli 采集与解码逻辑、波形自绘控件 LogicWaveItem
+│  ├─ logic/                   逻辑分析仪：WinUSB 直连（fx2lafwusb）、采集与解码逻辑（logicmanager）、波形自绘控件 LogicWaveItem
 │  ├─ ui/                      界面：Main.qml、App*.qml 通用控件、主题管理 ThemeManager
 │  ├─ cli/cli_main.cpp         命令行无头模式（lbview-cli.exe：监视/解析/XMODEM/YMODEM）
 │  ├─ common/                  chipdatabase.h 芯片预设（默认 STM32F103C8T6，可改 J-Link 型号/主频）
 │  ├─ tests/serial_selftest.cpp  自测（串口回环、协议/脚本、持久化、RTT/SystemView/J-Link、逻辑分析仪、绘图）
 │  └─ build/                   本地构建输出（不提交仓库；构建命令见下文）
 ├─ examples/protocol/          自定义解码脚本示例（sensor_line.js）
-├─ tools/sigrok-cli/           逻辑分析仪采集后端（sigrok-cli.exe + fx2lafw 运行环境，约 45 MB）
-├─ release/                    便携版压缩包 LBView-1.0.0-win64.zip 与 .sha256（Gitee 仓库；GitHub 见 Releases）
+├─ tools/sigrok-firmware/      fx2lafw 固件（WinUSB 直连自动上传用，约 110 KB；GPLv2）
+├─ tools/sigrok-cli/           可选兜底：sigrok-cli.exe（本地开发目录保留，便携版不随包分发）
 ├─ firmware/LBView_F103_Test/  STM32F103C8T6 测试固件（FreeRTOS + RTT + SystemView + USART1/测试信号）
 ├─ run-qt.cmd                  启动脚本
 ├─ preview.png                 串口页预览图
@@ -90,7 +90,13 @@ LBView/
 
 ## 逻辑分析仪说明
 
-- 采集后端使用 `tools/sigrok-cli/sigrok-cli.exe`（fx2lafw 驱动，Saleae Logic 兼容 8 通道设备）；也可用环境变量 `LBVIEW_SIGROK_CLI` 指定其他路径。
+- **默认使用 WinUSB 直连采集**（`qt/logic/fx2lafwusb.*`，不依赖 libusb/sigrok-cli 子进程）：
+  - 通过 SetupAPI 枚举 USB 设备接口，按 VID/PID 匹配 fx2lafw 支持的 FX2 设备（Saleae Logic 0925:3881、Cypress FX2 04b4:8613、sigrok 8/16ch、CWAV USBee SX/ZX/AX/DX、Braintechnology USB-LPS）；设备需已绑定 WinUSB 驱动（本机 Saleae 驱动即 WinUSB）。
+  - 首次采集时若设备尚未运行 fx2lafw 固件，会自动完成 ezusb 固件上传（CPU 复位保持 → 4KB 分块写入 → 释放复位 → 等待重新枚举），之后固件保留在设备内，后续采集无需重新上传（启动更快）。
+  - 采集使用 32 笔并发异步 bulk IN 请求（每笔约 8 ms、最大 64 KB）避免 FX2 小 FIFO 溢出；支持定时、连续、触发采样，停止时可立即中止并返回已收样本。
+  - 若 USB 数据流中途中断（设备停止发送，常见于 USB 带宽不足/接触不良），约 0.5 s 无数据后自动结束并保留已收样本，状态栏显示“采集不完整（直连）/ 采集中断（直连）”，CLI 把原因输出到标准错误；不会再无限等待。
+  - 直连不可用（设备未绑定 WinUSB）或设置环境变量 `LBVIEW_NO_DIRECT_USB=1` 时，回退到 `tools/sigrok-cli/sigrok-cli.exe`（若存在）；可用 `LBVIEW_SIGROK_CLI` 指定其他路径。调试：`LBVIEW_FX2_FORCE_UPLOAD=1` 强制重传固件，`LBVIEW_FX2_FIRMWARE_DIR` 指定固件目录。
+- 采集性能优化：跳变表构建改为 64 位字并行比较 + `ctz` 位枚举（8 个样本一组、只访问真正跳变的通道），4 MB 随机数据建表+解码约 36 ms；软件预触发等待阶段改为超过 2 倍预触发量才批量裁剪并重建，长等待不再每来一块数据就重建一次。
 - 左侧自上而下：设备状态、显示通道（D0–D7）、采样率（20 kHz–24 MHz）、采集模式（采样时间 / 连续采集 / 触发采样）。连续采集模式最长 64 M 样本缓冲，直至手动停止；触发采样采用**软件预触发**：内部以连续流方式采集并在本地检测所选通道的上升/下降沿，触发点前保留所选比例（预触发 0/25/50/75%，未触发前仅保留最近预触发样本不占内存）样本、触发后采满剩余窗口后自动停止；采集时长沿用采样时间设置，完成后只保留触发窗口内的数据。
 - 协议解码在波形区右键通道行设置：先在“解码格式”下拉框选择 无 / UART / I2C / SPI / 1-Wire / Modbus RTU / CAN / LIN / I2S / JTAG / SWD / DMX512 / SMBus / HDLC/PPP / MIDI，再设置该格式的对应参数（UART：本通道 RX + 波特率 + 帧格式 8N1/8E1/8O1/8N2/7E1/7O1/7N2/5N1 + 字符编码；I2C：SDA/SCL 角色下拉框；SPI：CLK/MOSI/MISO/CS 角色下拉框 + SPI 模式 0–3；1-Wire：本通道作为 DQ 数据线；Modbus RTU：本通道作为总线 RX + 波特率 + 帧格式，按 ≥3.5 字符静默分帧并校验 CRC16；CAN：本通道接 CAN 收发器逻辑电平，选波特率（125k/250k/500k/1M），自动去位填充并校验 CRC-15，输出标准/扩展帧 ID、数据字节与远程帧；LIN：本通道接 LIN 收发器逻辑电平，选波特率，以 Break 分帧并校验 Sync/PID/经典或增强校验和；I2S：WS/BCLK/SD 角色 + 位宽 + 标准/左对齐；JTAG：TCK/TMS/TDI/TDO 角色；SWD：CLK/IO 角色；DMX512：固定 250 kbps、≥80us Break；SMBus：SDA/SCL 角色 + PEC；HDLC/PPP：波特率 + 8N1；MIDI：固定 31250 bps；CAN/LIN 要求采样率至少为波特率的 4 倍，建议 8 倍以上）。
 - 波形区：滚轮缩放、拖动平移、双击自适应时间轴、悬停显示时间与采样点；默认通道行高等于八通道铺满时单通道高度，通道行从顶部到底部铺满无空隙；未采集时时间标尺与网格仍按当前采样率/采集时间显示；标签区拖动只调整该通道行高，双击恢复默认；顶部“自适应”让当前显示的通道铺满波形区。
@@ -126,7 +132,7 @@ LBView/
 qt\build\serial_selftest.exe COM6
 ```
 
-覆盖 84 项：RTT 日志追加/过滤/清空、SystemView 单包解析、SystemView 演示事件流、SystemView 会话切换丢弃旧事件、SystemView 任务名回填、SystemView 系统描述与中断名/纯文本描述、RTT 会话保存与离线打开（含离线禁止发送/清空/格式错误提示）、SystemView 会话保存与离线打开（含时间轴快照/清空/格式错误提示）、逻辑分析仪悬停自动测量（方波、30% 占空比高/低电平、首个边沿前、恒定电平、时间/频率格式化）、ANSI 转义解析（去控制序列、SGR 颜色、256 色/真彩色、高亮规则、忽略 CSI/OSC）、日志模型（关键字/方向过滤、ANSI 富文本、高亮规则、HEX 模式、无结果、纯文本导出）、新会话默认 RawData（串口助手、不显示波形区）与旧会话升级默认 RawData（忽略旧 plotProtocol）、引擎选择随会话持久化、JLink_x64.dll 加载与导出函数、逻辑分析仪 UART 解码/1-Wire 解码/搜索/HEX/I2C 解码/UART 帧格式（7E1/8E1）/Modbus RTU 解码/CAN 解码/LIN 解码/I2S 解码/JTAG 解码/SWD 解码/DMX512 解码/SMBus 解码/HDLC/PPP 解码/MIDI 解码/SPI 模式与预触发配置、自定义帧 / Modbus RTU / Modbus ASCII 解析、自定义解码脚本（跨包拼帧解析与加载失败提示）、协议组帧发送（自定义帧、Modbus RTU 03/06/16、Modbus ASCII、参数校验、HEX 原始字节发送）、XMODEM/YMODEM 协议引擎（CRC16 标准向量、33KB XMODEM 含块号回绕回环、YMODEM 文件名/大小回环）、数据绘图协议引擎（FireWater 文本 CSV 解析、JustFloat 二进制浮点解析、RawData 原始字节、通道显示隐藏、帧时间戳单调、绘图 CSV 导出）、串口与主题配置持久化、旧主题标识兼容、端口枚举、打开/关闭、文本收发、字节计数（含换行）、HEX 发送与显示、定时发送、文件发送、GBK 中文回环、清空日志。
+覆盖 84 项：跳变表位并行构建与逐样本结果一致性、4MB 样本载入（建表+解码）耗时基准、RTT 日志追加/过滤/清空、SystemView 单包解析、SystemView 演示事件流、SystemView 会话切换丢弃旧事件、SystemView 任务名回填、SystemView 系统描述与中断名/纯文本描述、RTT 会话保存与离线打开（含离线禁止发送/清空/格式错误提示）、SystemView 会话保存与离线打开（含时间轴快照/清空/格式错误提示）、逻辑分析仪悬停自动测量（方波、30% 占空比高/低电平、首个边沿前、恒定电平、时间/频率格式化）、ANSI 转义解析（去控制序列、SGR 颜色、256 色/真彩色、高亮规则、忽略 CSI/OSC）、日志模型（关键字/方向过滤、ANSI 富文本、高亮规则、HEX 模式、无结果、纯文本导出）、新会话默认 RawData（串口助手、不显示波形区）与旧会话升级默认 RawData（忽略旧 plotProtocol）、引擎选择随会话持久化、JLink_x64.dll 加载与导出函数、逻辑分析仪 UART 解码/1-Wire 解码/搜索/HEX/I2C 解码/UART 帧格式（7E1/8E1）/Modbus RTU 解码/CAN 解码/LIN 解码/I2S 解码/JTAG 解码/SWD 解码/DMX512 解码/SMBus 解码/HDLC/PPP 解码/MIDI 解码/SPI 模式与预触发配置、自定义帧 / Modbus RTU / Modbus ASCII 解析、自定义解码脚本（跨包拼帧解析与加载失败提示）、协议组帧发送（自定义帧、Modbus RTU 03/06/16、Modbus ASCII、参数校验、HEX 原始字节发送）、XMODEM/YMODEM 协议引擎（CRC16 标准向量、33KB XMODEM 含块号回绕回环、YMODEM 文件名/大小回环）、数据绘图协议引擎（FireWater 文本 CSV 解析、JustFloat 二进制浮点解析、RawData 原始字节、通道显示隐藏、帧时间戳单调、绘图 CSV 导出）、串口与主题配置持久化、旧主题标识兼容、端口枚举、打开/关闭、文本收发、字节计数（含换行）、HEX 发送与显示、定时发送、文件发送、GBK 中文回环、清空日志。
 
 真机文件传输测试（需已烧录带 `yrx/xrx/ytx/xtx` 命令的测试固件并接好 USB-TTL）：
 
@@ -179,7 +185,7 @@ qt\build\lbview-cli.exe ymodem-send COM6 --file app.bin --pre yrx
 qt\build\lbview-cli.exe ymodem-recv COM6 --out app.bin --pre ytx
 qt\build\lbview-cli.exe xmodem-send COM6 --file app.bin --baud 115200
 
-# 逻辑分析仪：用 sigrok-cli 实时采集 + 解码（D0 接 UART 115200 8N1），并保存原始采样
+# 逻辑分析仪：实时采集（优先 WinUSB 直连，无直连时回退 sigrok-cli）+ 解码（D0 接 UART 115200 8N1），并保存原始采样
 qt\build\lbview-cli.exe logic --capture --rate 1000000 --ms 200 --mask 01 --out cap.bin --decode D0=uart:115200:8N1:utf8
 # 离线解码采样文件，输出 JSON；可同时配置多通道/多协议（D1=i2c、D2=i2c、D3=spi:0 ...）
 qt\build\lbview-cli.exe logic --file cap.bin --rate 1000000 --decode D0=uart:115200:8N1 --json
@@ -218,14 +224,16 @@ windeployqt --release --qmldir . build\LBViewQt.exe
 
 ## 打包发布
 
-便携版压缩包 `LBView-1.0.0-win64.zip`（约 73 MB）下载地址：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) 或 Gitee 仓库的 `release/` 目录（同目录附 `.sha256` 校验文件）。解压后的目录包含：
+便携版压缩包 `LBView-1.1.0-win64.zip` 下载地址：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) ｜ [Gitee 发行版](https://gitee.com/Liu-Bang68/LBView_Tool/releases)（同目录附 `.sha256` 校验文件）。解压后的目录包含：
 
 - `LBViewQt.exe` / `启动 LBView.cmd`：启动图形界面（`启动 LBView.cmd` 等价于 `LBViewQt.exe`）
 - `lbview-cli.exe` / `run-cli.cmd <命令> [选项]`：命令行工具
 - `serial_selftest.exe`：离线/回环自测（用法见上文）
-- `tools/sigrok-cli/`、`examples/`、Qt 运行库与 QML 模块、`README.md`
+- `tools/sigrok-firmware/`（fx2lafw 固件，WinUSB 直连第一次连接设备时自动上传，约 110 KB）、`examples/`、Qt 运行库与 QML 模块、`README.md`
 
-本地打包步骤（生成 `dist\LBView\` 与 `dist\LBView-1.0.0-win64.zip`）：
+> 自 v1.1.0 起逻辑分析仪改为 WinUSB 直连，便携包不再附带 45 MB 的 `tools/sigrok-cli`（源码目录仍保留，供本地开发作为兜底）。压缩包因此从约 73 MB 缩小到约 46 MB，且不再依赖外部进程。
+
+本地打包步骤（生成 `dist\LBView\` 与 `dist\LBView-1.1.0-win64.zip`）：
 
 ```powershell
 windeployqt --release --qmldir D:\Keil5\MDK\LBView\qt --compiler-runtime --no-translations dist\LBView\LBViewQt.exe
@@ -234,6 +242,6 @@ windeployqt --release --compiler-runtime --no-translations dist\LBView\lbview-cl
 
 ## 后续计划
 
-1. 逻辑分析仪进一步进阶：libusb 直连 fx2lafw（去掉 sigrok-cli 子进程）、多次触发/触发计数、更多解码器
+1. 逻辑分析仪：多次触发/触发计数、更精细的触发条件（多通道与/或、脉宽触发）、更多解码器
 2. 串口原始数据录制与离线回放、协议解码结果导出
 3. 可选：Inno Setup 安装包（当前提供便携 zip）

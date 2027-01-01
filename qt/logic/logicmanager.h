@@ -10,6 +10,8 @@
 #include <QTimer>
 #include <QSettings>
 
+class Fx2CaptureThread;
+
 class LogicManager : public QObject
 {
     Q_OBJECT
@@ -259,12 +261,16 @@ private slots:
     void onCaptureReadyRead();
     void onCaptureErrorReady();
     void onCaptureFinished(int exitCode, QProcess::ExitStatus status);
+    void onDirectChunk(const QByteArray &chunk);
+    void onDirectStarted(bool firmwareUploaded);
+    void onDirectFinished();
 
 private:
     void loadConfig();
     void saveConfig();
     void setStatus(const QString &text);
     void beginCapture(int mode);
+    bool tryStartDirectCapture(bool continuous, bool streamTriggered);
     void appendChunk(const QByteArray &chunk);
     void appendData(const QByteArray &chunk);
     void setData(const QByteArray &data);
@@ -294,6 +300,9 @@ private:
     bool m_persistConfig = true;
     QProcess *m_scanProcess = nullptr;
     QProcess *m_process = nullptr;
+    Fx2CaptureThread *m_usbThread = nullptr;
+    bool m_directCapture = false;
+    bool m_directFirmwareUploaded = false;
     QTimer m_decodeTimer;
 
     QString m_deviceText;
