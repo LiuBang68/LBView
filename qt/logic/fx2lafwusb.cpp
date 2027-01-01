@@ -621,7 +621,7 @@ void Fx2CaptureThread::run()
         usb.abortPipe();
         for (ReadSlot &s : readSlots) {
             if (s.pending) {
-                WaitForSingleObject(s.ov.hEvent, 200);
+                WaitForSingleObject(s.ov.hEvent, 100);
                 s.pending = false;
             }
         }

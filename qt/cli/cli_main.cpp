@@ -117,7 +117,7 @@ void printHelp()
                "\n"
                "logic 选项：\n"
                "  --file <采样文件>  离线解码：1 字节/样本的原始采样文件\n"
-               "  --capture          用 sigrok-cli 实时采集（与 --file 二选一；默认无 --file 即采集）\n"
+               "  --capture          实时采集（优先 WinUSB 直连，无直连设备时回退 sigrok-cli；与 --file 二选一，默认无 --file 即采集）\n"
                "  --rate <Hz>        采样率（20k–24M 中的档位，默认 1000000）\n"
                "  --ms <毫秒>        采集时间（默认 200）\n"
                "  --mask <HEX>       通道掩码（默认 FF，如 0F 只采 D0–D3）\n"

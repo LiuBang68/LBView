@@ -388,7 +388,7 @@ LogicManager::~LogicManager()
 {
     if (m_usbThread) {
         m_usbThread->requestStop();
-        m_usbThread->wait(2000);
+        m_usbThread->wait(6000);
         m_usbThread = nullptr;
     }
     if (m_process && m_process->state() != QProcess::NotRunning) {
