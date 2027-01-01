@@ -26,7 +26,7 @@ Qt 6.8.3 + QML + C++20 的嵌入式调试工具（旧 Electron 版保留在 git 
 - [x] 设置持久化：主题、窗口位置尺寸、多串口会话配置、显示/发送选项、协议配置、预设指令、发送历史、各页面配置与面板尺寸
 - [x] RTT 打印页：64 位 `JLink_x64.dll` 动态加载、目标芯片选择（默认 STM32F103C8T6）、SWD/JTAG、速度、自动检测/多通道、UTF-8/GBK、搜索范围、连接/断开、暂停、清空、保存日志、下行发送、日志级别着色、演示模式；日志支持 ANSI 彩色渲染；**会话保存 / 离线打开**（`.lbrtt`，保留通道、时间戳、级别与文本，离线状态禁止下行发送）
 - [x] FreeRTOS/SystemView 页：通过 J-Link RTT 通道采集 SystemView 事件流，任务详情（栈/优先级/激活次数/运行时间/CPU 占用）、可拖拽缩放的时间轴、增量事件列表（取消自动滚动后保持当前位置）、导出 CSV、暂停、自动滚动/跟随、演示模式；**会话保存 / 离线打开**（`.lbsv`，保存 CPU 频率与原始事件流，离线重建任务/时间轴/事件列表）
-- [x] 逻辑分析仪页：**WinUSB 直连 fx2lafw 采集**（直接操作 USB 设备，无需 sigrok-cli 子进程；自动识别/上传固件、多笔异步 bulk 传输、开箱即用的 10 个常用 FX2 设备预设；Windows 上仍保留 sigrok-cli 作为兜底）、fx2lafw（Saleae 兼容）8 通道显示、自绘波形（滚轮缩放/拖拽平移/双击自适应/悬停读数）、UART（UTF-8/GBK/HEX、8 种帧格式）、I2C、SPI（模式 0–3 可选）、1-Wire、**Modbus RTU**（静默分帧 + CRC16）、**CAN 2.0**（125k–1Mbps、标准/扩展帧、位填充、CRC-15、远程帧）、**LIN**（Break 分帧、0x55 同步、PID 校验、经典/增强校验和）、**I2S**（WS/BCLK/SD，16/24/32 位，标准 I2S/左对齐）、**JTAG**（TCK/TMS/TDI/TDO TAP 状态机、IR/DR 移位）、**SWD**（SWCLK/SWDIO 请求/ACK/32 位数据）、**DMX512**（250 kbps、Break 分帧、起始码+时隙）、**SMBus**（SDA/SCL 事务汇总 + PEC CRC-8）、**HDLC/PPP**（0x7E 定界/0x7D 转义/PPP FCS）、**MIDI**（31250 bps，Note/CC/Program/Bend 等）解码、解码色块叠加、解码列表搜索/点击跳转、导出 CSV、演示模式
+- [x] 逻辑分析仪页：**WinUSB 直连 fx2lafw 采集**（直接操作 USB 设备，无需 sigrok-cli 子进程；自动识别/上传固件、多笔异步 bulk 传输、开箱即用的 10 个常用 FX2 设备预设；需要时还可回退到 sigrok-cli 兜底）、fx2lafw（Saleae 兼容）8 通道显示、自绘波形（滚轮缩放/拖拽平移/双击自适应/悬停读数）、UART（UTF-8/GBK/HEX、8 种帧格式）、I2C、SPI（模式 0–3 可选）、1-Wire、**Modbus RTU**（静默分帧 + CRC16）、**CAN 2.0**（125k–1Mbps、标准/扩展帧、位填充、CRC-15、远程帧）、**LIN**（Break 分帧、0x55 同步、PID 校验、经典/增强校验和）、**I2S**（WS/BCLK/SD，16/24/32 位，标准 I2S/左对齐）、**JTAG**（TCK/TMS/TDI/TDO TAP 状态机、IR/DR 移位）、**SWD**（SWCLK/SWDIO 请求/ACK/32 位数据）、**DMX512**（250 kbps、Break 分帧、起始码+时隙）、**SMBus**（SDA/SCL 事务汇总 + PEC CRC-8）、**HDLC/PPP**（0x7E 定界/0x7D 转义/PPP FCS）、**MIDI**（31250 bps，Note/CC/Program/Bend 等）解码、解码色块叠加、解码列表搜索/点击跳转、导出 CSV、演示模式
   - 左侧配置（自上而下）：设备状态 / 显示通道（D0–D7，点击即时在右侧增删通道行，未开始采集也显示通道）/ 采样率 / 采集模式（三选一：采样时间、连续采集、触发采样）/ 启动或停止采集。选择哪个模式才显示对应设置：采样时间→采集时间；连续采集→无需时间；触发采样→触发通道 + 触发边沿（上升沿 / 下降沿）+ 触发位置（预触发 0% / 25% / 50% / 75%）
   - 通道行布局：默认行高 = 八个通道同时铺满波形区时单个通道的高度，通道行从波形区最顶端紧贴标尺依次排列、最后一个通道紧贴底部，上下不留空隙；在某通道左侧标签区上下拖动只调整该通道行高（持久化到 `logic/waveRowHeights`），双击该通道标签恢复默认；右上角“自适应”让当前显示的通道平分铺满波形区（`logic/waveRowFit`）
   - 通道解码：右键通道行，在“解码格式”**下拉框**选择 无 / UART / I2C / SPI / 1-Wire（便于以后扩展更多协议），只有选中对应格式才展开其设置——UART 显示波特率/帧格式（8N1/8E1/8O1/8N2/7E1/7O1/7N2/5N1）/字符编码，I2C 显示 SDA/SCL 角色下拉框，SPI 显示 CLK/MOSI/MISO/CS 角色下拉框，1-Wire 显示说明
@@ -58,8 +58,8 @@ LBView/
 │  ├─ tests/serial_selftest.cpp  自测（串口回环、协议/脚本、持久化、RTT/SystemView/J-Link、逻辑分析仪、绘图）
 │  └─ build/                   本地构建输出（不提交仓库；构建命令见下文）
 ├─ examples/protocol/          自定义解码脚本示例（sensor_line.js）
-├─ tools/sigrok-firmware/      fx2lafw 固件（WinUSB 直连自动上传用，约 110 KB；GPLv2）
-├─ tools/sigrok-cli/           可选兜底：sigrok-cli.exe（本地开发目录保留，便携版不随包分发）
+├─ tools/sigrok-firmware/      fx2lafw 固件（WinUSB 直连自动上传用，约 200 KB 含许可证；GPLv2）
+├─ tools/sigrok-cli/           可选兜底（Git 仓库与便携版均不包含；需要时把 sigrok-cli.exe 放到此目录）
 ├─ firmware/LBView_F103_Test/  STM32F103C8T6 测试固件（FreeRTOS + RTT + SystemView + USART1/测试信号）
 ├─ run-qt.cmd                  启动脚本
 ├─ preview.png                 串口页预览图
@@ -229,9 +229,9 @@ windeployqt --release --qmldir . build\LBViewQt.exe
 - `LBViewQt.exe` / `启动 LBView.cmd`：启动图形界面（`启动 LBView.cmd` 等价于 `LBViewQt.exe`）
 - `lbview-cli.exe` / `run-cli.cmd <命令> [选项]`：命令行工具
 - `serial_selftest.exe`：离线/回环自测（用法见上文）
-- `tools/sigrok-firmware/`（fx2lafw 固件，WinUSB 直连第一次连接设备时自动上传，约 110 KB）、`examples/`、Qt 运行库与 QML 模块、`README.md`
+- `tools/sigrok-firmware/`（fx2lafw 固件，WinUSB 直连第一次连接设备时自动上传，约 200 KB 含 COPYING 许可证）、`examples/`、Qt 运行库与 QML 模块、`README.md`
 
-> 自 v1.1.0 起逻辑分析仪改为 WinUSB 直连，便携包不再附带 45 MB 的 `tools/sigrok-cli`（源码目录仍保留，供本地开发作为兜底）。压缩包因此从约 73 MB 缩小到约 46 MB，且不再依赖外部进程。
+> 自 v1.1.0 起逻辑分析仪改为 WinUSB 直连，Git 仓库与便携包均不再包含 45 MB 的 `tools/sigrok-cli`（需要兜底时可自行把 `sigrok-cli.exe` 放到该目录）。压缩包因此从约 73 MB 缩小到约 46 MB，且不再依赖外部进程。
 
 本地打包步骤（生成 `dist\LBView\` 与 `dist\LBView-1.1.0-win64.zip`）：
 
