@@ -604,30 +604,51 @@ void RttManager::onWorkerData(int channel, const QByteArray &bytes)
 
     QByteArray &pending = m_pending[channel];
     pending += bytes;
+    // 一次到达的数据可能包含多行：解码后整批追加到日志模型，只发一次行插入通知
+    QVector<RttLogModel::PendingRow> batch;
     int idx = -1;
     while ((idx = pending.indexOf('\n')) >= 0) {
         QByteArray line = pending.left(idx);
         pending.remove(0, idx + 1);
         if (line.endsWith('\r'))
             line.chop(1);
-        handleDecodedLine(channel, decodeBytes(line, m_encoding));
+        const QString text = decodeBytes(line, m_encoding);
+        RttLogModel::PendingRow p;
+        p.channel = channel;
+        p.text = text;
+        p.level = detectLevel(text);
+        batch.append(p);
     }
     if (pending.size() > 8192) {
-        handleDecodedLine(channel, decodeBytes(pending, m_encoding));
+        const QString text = decodeBytes(pending, m_encoding);
         pending.clear();
+        RttLogModel::PendingRow p;
+        p.channel = channel;
+        p.text = text;
+        p.level = detectLevel(text);
+        batch.append(p);
     }
+    if (!batch.isEmpty())
+        m_model.appendRows(batch);
     m_flushTimer.start();
 }
 
 void RttManager::flushPending()
 {
+    QVector<RttLogModel::PendingRow> batch;
     for (auto it = m_pending.begin(); it != m_pending.end(); ++it) {
         if (it.value().isEmpty())
             continue;
         const QString text = decodeBytes(it.value(), m_encoding);
         it.value().clear();
-        handleDecodedLine(it.key(), text);
+        RttLogModel::PendingRow p;
+        p.channel = it.key();
+        p.text = text;
+        p.level = detectLevel(text);
+        batch.append(p);
     }
+    if (!batch.isEmpty())
+        m_model.appendRows(batch);
 }
 
 void RttManager::setActiveChannel(int channel)
@@ -760,16 +781,22 @@ bool RttManager::openSession(const QUrl &url)
     m_pending.clear();
     m_model.clear();
     QList<int> foundChannels;
+    QVector<RttLogModel::PendingRow> batch;
+    batch.reserve(rows.size());
     for (const QJsonValue &v : rows) {
         const QJsonObject o = v.toObject();
         const int ch = o.value(QStringLiteral("c")).toInt(-1);
-        const QString time = o.value(QStringLiteral("t")).toString();
-        const QString text = o.value(QStringLiteral("x")).toString();
-        const int level = o.value(QStringLiteral("l")).toInt(0);
-        m_model.appendWithTime(ch, time, text, level);
+        RttLogModel::PendingRow p;
+        p.channel = ch;
+        p.time = o.value(QStringLiteral("t")).toString();
+        p.text = o.value(QStringLiteral("x")).toString();
+        p.level = o.value(QStringLiteral("l")).toInt(0);
+        batch.append(p);
         if (ch >= 0 && !foundChannels.contains(ch))
             foundChannels.append(ch);
     }
+    if (!batch.isEmpty())
+        m_model.appendRows(batch);
     std::sort(foundChannels.begin(), foundChannels.end());
 
     m_channels.clear();

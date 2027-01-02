@@ -10,7 +10,12 @@
 #include <QTimer>
 #include <QSettings>
 
+#include "logicdecoders.h"
+#include "logicdecodemodel.h"
+
 class Fx2CaptureThread;
+struct Fx2DeviceInfo;
+class QThread;
 
 class LogicManager : public QObject
 {
@@ -74,6 +79,7 @@ class LogicManager : public QObject
     Q_PROPERTY(double durationMs READ durationMs NOTIFY dataChanged)
     Q_PROPERTY(int decodedCount READ decodedCount NOTIFY decodedChanged)
     Q_PROPERTY(QVariantList decoded READ decoded NOTIFY decodedChanged)
+    Q_PROPERTY(LogicDecodeModel* decodedModel READ decodedModel CONSTANT)
     Q_PROPERTY(int dataVersion READ dataVersion NOTIFY dataChanged)
     Q_PROPERTY(QStringList channelNames READ channelNames CONSTANT)
     Q_PROPERTY(QStringList sampleRateLabels READ sampleRateLabels CONSTANT)
@@ -86,17 +92,7 @@ class LogicManager : public QObject
     Q_PROPERTY(QStringList channelBadges READ channelBadges NOTIFY configChanged)
 
 public:
-    struct DecodedItem {
-        QString protocol;      // "UART" / "I2C" / "SPI"
-        QString label;         // 通道列显示文本，如 "D0"
-        int channel = -1;      // 波形上叠加显示的通道
-        QString kind;          // "uart" / "start" / "stop" / "data"
-        quint64 startSample = 0;
-        quint64 endSample = 0;
-        int value = 0;
-        QString text;
-        bool valid = true;
-    };
+    using DecodedItem = LogicDecodedItem;
 
     explicit LogicManager(QObject *parent = nullptr);
     ~LogicManager() override;
@@ -155,8 +151,9 @@ public:
     double captureTimeMs() const;
     quint64 sampleCount() const { return static_cast<quint64>(m_data.size()); }
     double durationMs() const { return sampleCount() * 1000.0 / sampleRate(); }
-    int decodedCount() const { return m_decoded.size(); }
-    QVariantList decoded() const { return m_decoded; }
+    int decodedCount() const { return m_decodeModel->count(); }
+    QVariantList decoded() const { return m_decodeModel->toVariantList(); }
+    LogicDecodeModel *decodedModel() const { return m_decodeModel; }
     int dataVersion() const { return m_dataVersion; }
     QStringList channelNames() const;
     QStringList sampleRateLabels() const;
@@ -198,6 +195,14 @@ public:
     Q_INVOKABLE void loadDemoData();
     // 直接载入一段原始采样（1 字节/样本）并重新解码（测试/导入用）
     void loadRawData(const QByteArray &data);
+    // 追加一段原始采样并按增量方式刷新解码（模拟连续采集/离线回放；flush=true 收尾未决事务）
+    void appendSamplesIncremental(const QByteArray &chunk, bool flush);
+    // 连续增量解析时内存中最多保留的解码条目数（0 = 不限制）；超出后成批丢弃最旧条目，默认 200000
+    void setRetainedItemLimit(int limit);
+    // 当前采样缓冲 / 跳变表 / 解码条目占用容量（字节；诊断与测试用）
+    qint64 storageCapacityBytes() const;
+    // 丢弃最前面的 drop 个样本并同步边沿表（预触发滚动裁剪用，不触发通知）
+    void trimFrontSamples(int drop);
 
     void setSampleRateIndex(int index);
     void setCaptureTimeIndex(int index);
@@ -269,41 +274,47 @@ private:
     void loadConfig();
     void saveConfig();
     void setStatus(const QString &text);
+    void startDirectScan();
+    void startSigrokScan();
     void beginCapture(int mode);
     bool tryStartDirectCapture(bool continuous, bool streamTriggered);
     void appendChunk(const QByteArray &chunk);
     void appendData(const QByteArray &chunk);
     void setData(const QByteArray &data);
+    void compactStorage();
     void rebuildEdges();
+    void trimEdgesFromFront(int drop);
     void decode();
+    // flush=false 时增量解析新增数据（连续采集定时刷新用）；flush=true 时把未决事务收尾
+    void refreshDecode(bool flush);
+    LogicDecodeConfig buildDecodeConfig() const;
+    void appendItemOrdered(const LogicDecodedItem &it);
     void rebuildDecodedList();
-    void decodeUart(int ch, int baud, int encoding);
-    void decodeOneWire(int ch);
-    void decodeI2C(int sdaCh, int sclCh);
-    void decodeSPI(int csCh, int clkCh, int mosiCh, int misoCh);
-    void decodeModbus(int ch, int baud);
-    void decodeCan(int ch, int baud);
-    void decodeLin(int ch, int baud);
-    void decodeI2S(int wsCh, int bclkCh, int sdCh);
-    void decodeJtag(int tckCh, int tmsCh, int tdiCh, int tdoCh);
-    void decodeSwd(int clkCh, int ioCh);
-    void decodeDmx(int ch);
-    void decodeHdlc(int ch, int baud);
-    void decodeMidi(int ch);
-    void decodeSmbus(int sdaCh, int sclCh);
     void checkSoftwareTrigger();
     int triggerPrePercent() const;
     int bitAt(int ch, qint64 index) const;
     void scheduleDecode();
+    int decodeDelayMs() const;
+    void scheduleDataNotify();
 
     QSettings m_settings;
     bool m_persistConfig = true;
     QProcess *m_scanProcess = nullptr;
     QProcess *m_process = nullptr;
+    QThread *m_scanThread = nullptr; // 后台枚举 FX2 设备的线程
+    Fx2DeviceInfo *m_directDevice = nullptr; // 最近一次扫描到的直连设备（开始采集时复用，避免再次枚举）
+    int m_scanToken = 0;                     // 扫描序号：丢弃过期的枚举结果
     Fx2CaptureThread *m_usbThread = nullptr;
     bool m_directCapture = false;
     bool m_directFirmwareUploaded = false;
     QTimer m_decodeTimer;
+    QTimer m_dataNotifyTimer;      // 连续/触发流采集时合并 dataChanged，约 30fps 通知界面重绘
+    qint64 m_lastDecodeMs = 0;
+    LogicDecodeEngine m_engine;
+    LogicDecodeConfig m_engineConfig;
+    bool m_engineValid = false;    // 增量状态是否对应当前缓冲与配置（裁剪/替换缓冲后失效）
+    qint64 m_engineDataSize = 0;
+    int m_itemLimit = 200000;      // 增量解析保留的解码条目上限（0 = 不限制）
 
     QString m_deviceText;
     bool m_deviceFound = false;
@@ -372,7 +383,7 @@ private:
     int m_dataVersion = 0;
 
     QVector<DecodedItem> m_items;
-    QVariantList m_decoded;
+    LogicDecodeModel *m_decodeModel = nullptr;
     QString m_search;
 
     static const QVector<double> s_sampleRates;

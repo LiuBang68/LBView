@@ -77,23 +77,47 @@ void RttLogModel::append(int channel, const QString &text, int level)
 
 void RttLogModel::appendWithTime(int channel, const QString &time, const QString &text, int level)
 {
-    Row row;
-    row.channel = channel;
-    row.time = time;
-    row.text = AnsiText::stripAnsi(text);
-    row.rich = AnsiText::toHtml(text);
-    row.level = level;
+    PendingRow p;
+    p.channel = channel;
+    p.time = time;
+    p.text = text;
+    p.level = level;
+    appendRows(QVector<PendingRow>{p});
+}
 
-    m_all.append(row);
+void RttLogModel::appendRows(const QVector<PendingRow> &batch)
+{
+    if (batch.isEmpty())
+        return;
+    QVector<Row> staged;
+    staged.reserve(batch.size());
+    for (const PendingRow &p : batch) {
+        Row row;
+        row.channel = p.channel;
+        row.time = p.time.isEmpty() ? QTime::currentTime().toString(QStringLiteral("HH:mm:ss.zzz")) : p.time;
+        row.text = AnsiText::stripAnsi(p.text);
+        row.rich = AnsiText::toHtml(p.text);
+        row.level = p.level;
+        staged.append(row);
+    }
+    m_all.reserve(m_all.size() + staged.size());
+    for (const Row &row : staged)
+        m_all.append(row);
     if (m_all.size() > m_maxAllRows)
         m_all.remove(0, m_all.size() - m_maxAllRows);
 
-    if (!matches(row))
+    QVector<Row> matched;
+    matched.reserve(staged.size());
+    for (const Row &row : staged) {
+        if (matches(row))
+            matched.append(row);
+    }
+    if (matched.isEmpty())
         return;
-
     const int pos = m_view.size();
-    beginInsertRows(QModelIndex(), pos, pos);
-    m_view.append(row);
+    beginInsertRows(QModelIndex(), pos, pos + matched.size() - 1);
+    for (const Row &row : matched)
+        m_view.append(row);
     endInsertRows();
     trimView();
     emit countChanged();

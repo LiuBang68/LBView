@@ -3,11 +3,13 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
 #include <QStringDecoder>
 #include <QTextStream>
+#include <QThread>
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
@@ -118,28 +120,6 @@ QVector<int> canStuffBits(const QVector<int> &bits)
 
 constexpr int kMaxContinuousSamples = 64 * 1024 * 1024;
 constexpr int kMaxDecodedRows = 4000;
-
-QString hexByte(int v, bool with0x)
-{
-    const QString digits = QStringLiteral("%1").arg(v & 0xFF, 2, 16, QChar('0')).toUpper();
-    return (with0x ? QStringLiteral("0x") : QStringLiteral("\\x")) + digits;
-}
-
-QString byteText(int v)
-{
-    if (v >= 0x20 && v <= 0x7E)
-        return QString(QChar(v));
-    return hexByte(v, true);
-}
-
-QString escapeByte(int v)
-{
-    if (v == 13) return QStringLiteral("\\r");
-    if (v == 10) return QStringLiteral("\\n");
-    if (v == 9) return QStringLiteral("\\t");
-    if (v >= 0x20 && v <= 0x7E) return QString(QChar(v));
-    return hexByte(v, false);
-}
 
 QByteArray stripTrailer(QByteArray buf)
 {
@@ -304,69 +284,6 @@ void appendI2cTransaction(QByteArray &buf, int sdaCh, int sclCh, double sr, int 
 
 } // namespace
 
-struct SampledUartByte {
-    int value;
-    qint64 start;
-    qint64 end; // 停止位中心采样点
-};
-int bitOfSample(const QByteArray &data, int ch, qint64 idx)
-{
-    if (idx < 0 || idx >= data.size())
-        return 0;
-    return (static_cast<quint8>(data.at(int(idx))) >> ch) & 1;
-}
-// 按 8N1 采样从 fromSample 到 toSample 之间的所有字节（空闲高、起始位下降沿）
-QVector<SampledUartByte> sampleUart8N1Bytes(const QByteArray &data, int ch,
-                                           const QVector<quint32> &edges, double bitSamples,
-                                           qint64 fromSample = 0, qint64 toSample = -1)
-{
-    QVector<SampledUartByte> out;
-    if (bitSamples < 2.0)
-        return out;
-    const qint64 n = toSample >= 0 ? qMin<qint64>(toSample, data.size()) : data.size();
-    size_t ei = 0;
-    while (ei < edges.size() && qint64(edges.at(ei)) < fromSample)
-        ++ei;
-    qint64 cursor = fromSample;
-    auto bitAtIdx = [&](qint64 idx) { return bitOfSample(data, ch, idx); };
-    while (ei < edges.size()) {
-        const qint64 e = edges.at(ei);
-        if (e >= n)
-            break;
-        if (bitAtIdx(e) != 0 || e < cursor) {
-            ++ei;
-            continue;
-        }
-        const qint64 mid = qRound64(e + bitSamples * 0.5);
-        if (mid >= n || bitAtIdx(mid) != 0) {
-            ++ei;
-            continue;
-        }
-        int val = 0;
-        bool ok = true;
-        for (int i = 0; i < 8; ++i) {
-            const qint64 si = qRound64(e + bitSamples * (1.5 + i));
-            if (si >= n) {
-                ok = false;
-                break;
-            }
-            if (bitAtIdx(si))
-                val |= (1 << i);
-        }
-        const qint64 stop = qRound64(e + bitSamples * 9.5);
-        if (!ok || stop >= n || bitAtIdx(stop) != 1) {
-            ++ei;
-            continue;
-        }
-        out.append({val, e, stop});
-        cursor = stop;
-        while (ei < edges.size() && qint64(edges.at(ei)) <= stop)
-            ++ei;
-    }
-    return out;
-}
-
-
 const QVector<double> LogicManager::s_sampleRates = kSampleRates;
 const QVector<int> LogicManager::s_bauds = kBauds;
 
@@ -376,7 +293,14 @@ LogicManager::LogicManager(QObject *parent)
 {
     m_decodeTimer.setSingleShot(true);
     m_decodeTimer.setInterval(250);
-    connect(&m_decodeTimer, &QTimer::timeout, this, &LogicManager::decode);
+    // 定时刷新用增量解析（只解析新增数据）；全量重建走 decode()
+    connect(&m_decodeTimer, &QTimer::timeout, this, [this] { refreshDecode(false); });
+    m_decodeModel = new LogicDecodeModel(this);
+
+    // 连续/触发流采集时采样以数十~数百次/秒到达：合并 dataChanged 到约 30fps，避免高频重绘与绑定刷新
+    m_dataNotifyTimer.setSingleShot(true);
+    m_dataNotifyTimer.setInterval(33);
+    connect(&m_dataNotifyTimer, &QTimer::timeout, this, &LogicManager::dataChanged);
 
     loadConfig();
     m_statusText = QStringLiteral("未采集");
@@ -386,6 +310,13 @@ LogicManager::LogicManager(QObject *parent)
 
 LogicManager::~LogicManager()
 {
+    ++m_scanToken; // 使尚未返回的后台枚举结果失效
+    if (m_scanThread) {
+        m_scanThread->wait(3000);
+        m_scanThread = nullptr;
+    }
+    delete m_directDevice;
+    m_directDevice = nullptr;
     if (m_usbThread) {
         m_usbThread->requestStop();
         m_usbThread->wait(6000);
@@ -1310,24 +1241,59 @@ void LogicManager::scan()
 
     // 优先走 WinUSB 直连：本地枚举 FX2 设备（无需启动 sigrok-cli，也不触发固件重传）
     if (!qEnvironmentVariableIsSet("LBVIEW_NO_DIRECT_USB")) {
-        const QList<Fx2DeviceInfo> direct = Fx2LafwUsb::enumerate();
-        if (!direct.isEmpty()) {
-            m_scanning = false;
-            m_deviceFound = true;
-            m_deviceText = QStringLiteral("%1（USB 直连）").arg(direct.first().name());
-            if (!m_demo && (m_statusText.isEmpty() || m_statusText.startsWith(QStringLiteral("未检测到"))))
-                setStatus(QStringLiteral("设备就绪（USB 直连）"));
-            emit deviceChanged();
-            emit stateChanged();
-            return;
-        }
+        startDirectScan();
+        return;
     }
+    startSigrokScan();
+}
 
+// 后台线程枚举 USB 设备：SetupAPI 枚举不再占用界面线程（启动自动扫描、点击“扫描设备”都不再卡一下）
+void LogicManager::startDirectScan()
+{
+    m_scanning = true;
+    emit stateChanged();
+    const int token = ++m_scanToken;
+    QThread *thread = QThread::create([this, token]() {
+        const QList<Fx2DeviceInfo> list = Fx2LafwUsb::enumerate();
+        QMetaObject::invokeMethod(this, [this, token, list]() {
+            if (token != m_scanToken)
+                return;
+            if (!list.isEmpty()) {
+                delete m_directDevice;
+                m_directDevice = new Fx2DeviceInfo(list.first());
+                m_scanning = false;
+                m_deviceFound = true;
+                m_deviceText = QStringLiteral("%1（USB 直连）").arg(list.first().name());
+                if (!m_demo && (m_statusText.isEmpty() || m_statusText.startsWith(QStringLiteral("未检测到"))))
+                    setStatus(QStringLiteral("设备就绪（USB 直连）"));
+                emit deviceChanged();
+                emit stateChanged();
+                return;
+            }
+            delete m_directDevice;
+            m_directDevice = nullptr;
+            m_scanning = false;
+            startSigrokScan();
+        }, Qt::QueuedConnection);
+    });
+    m_scanThread = thread;
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
+    connect(thread, &QThread::finished, this, [this, thread]() {
+        if (m_scanThread == thread)
+            m_scanThread = nullptr;
+    });
+    thread->start();
+}
+
+void LogicManager::startSigrokScan()
+{
     const QString exe = sigrokPath();
     if (exe.isEmpty()) {
+        m_scanning = false;
         m_deviceFound = false;
         m_deviceText = QStringLiteral("未检测到可直连设备，也未找到 sigrok-cli.exe（tools/sigrok-cli）");
         emit deviceChanged();
+        emit stateChanged();
         if (!m_demo)
             setStatus(QStringLiteral("未检测到逻辑分析仪，请检查 USB 连接与驱动（WinUSB）"));
         return;
@@ -1425,7 +1391,12 @@ bool LogicManager::tryStartDirectCapture(bool continuous, bool streamTriggered)
 {
     if (qEnvironmentVariableIsSet("LBVIEW_NO_DIRECT_USB"))
         return false;
-    const auto devices = Fx2LafwUsb::enumerate();
+    // 复用上次扫描到的设备，避免每次点击开始采集都重新枚举 USB
+    QList<Fx2DeviceInfo> devices;
+    if (m_directDevice)
+        devices.append(*m_directDevice);
+    else
+        devices = Fx2LafwUsb::enumerate();
     if (devices.isEmpty())
         return false;
 
@@ -1476,7 +1447,7 @@ void LogicManager::onDirectChunk(const QByteArray &chunk)
         }
         appendChunk(chunk);
         ++m_dataVersion;
-        emit dataChanged();
+        scheduleDataNotify();
         scheduleDecode();
         checkSoftwareTrigger();
     } else if (m_continuous) {
@@ -1492,6 +1463,10 @@ void LogicManager::onDirectFinished()
     Fx2CaptureThread *thread = m_usbThread;
     if (!thread)
         return;
+    if (m_dataNotifyTimer.isActive()) {
+        m_dataNotifyTimer.stop();
+        emit dataChanged();
+    }
     const QString errText = thread->errorText().trimmed();
     if (!errText.isEmpty())
         qWarning("fx2lafw 直连采集结束：%s", qPrintable(errText));
@@ -1573,6 +1548,7 @@ void LogicManager::onDirectFinished()
             setStatus(QStringLiteral("采集失败：%1").arg(errText.isEmpty() ? QStringLiteral("未收到数据，请检查设备连接") : errText));
         }
     }
+    compactStorage();
     emit stateChanged();
     emit configChanged();
 }
@@ -1593,6 +1569,7 @@ void LogicManager::beginCapture(int mode)
     m_captureBuffer.clear();
     m_captureError.clear();
     m_stopping = false;
+    m_lastDecodeMs = 0;
     m_continuous = continuous;
     m_capturing = true;
     m_triggerStream = streamTriggered;
@@ -1610,8 +1587,14 @@ void LogicManager::beginCapture(int mode)
 
     setData(QByteArray());
     m_items.clear();
-    m_decoded.clear();
+    m_decodeModel->clearAll();
     emit decodedChanged();
+
+    // 定时采集：按“采样率 × 采集时长”预估总量一次性预留缓冲，避免数据增长时反复倍增重分配拷贝
+    if (!continuous && !streamTriggered) {
+        const qint64 expected = qMax<qint64>(0, qRound64(sampleRate() * captureTimeMs() / 1000.0));
+        m_captureBuffer.reserve(int(qMin<qint64>(expected, qint64(kMaxContinuousSamples))));
+    }
 
     setStatus(continuous ? QStringLiteral("连续采集中...")
                          : (streamTriggered
@@ -1684,7 +1667,7 @@ void LogicManager::onCaptureReadyRead()
         }
         appendChunk(chunk);
         ++m_dataVersion;
-        emit dataChanged();
+        scheduleDataNotify();
         scheduleDecode();
         checkSoftwareTrigger();
     } else if (m_continuous) {
@@ -1729,8 +1712,8 @@ void LogicManager::checkSoftwareTrigger()
             }
         } else if (qint64(m_data.size()) > m_triggerPreSamples * 2) {
             const int keep = int(m_triggerPreSamples);
-            m_data.remove(0, m_data.size() - keep);
-            rebuildEdges();
+            // 只把边沿下标整体前移，无需重新扫描保留样本
+            trimFrontSamples(m_data.size() - keep);
             m_triggerEdgeCursor = m_edges[m_triggerChannel].size();
         }
         return;
@@ -1758,6 +1741,10 @@ void LogicManager::onCaptureFinished(int exitCode, QProcess::ExitStatus status)
 {
     Q_UNUSED(exitCode);
     Q_UNUSED(status);
+    if (m_dataNotifyTimer.isActive()) {
+        m_dataNotifyTimer.stop();
+        emit dataChanged();
+    }
     QByteArray rest;
     QByteArray err;
     if (m_process) {
@@ -1868,6 +1855,8 @@ void LogicManager::onCaptureFinished(int exitCode, QProcess::ExitStatus status)
             setStatus(QStringLiteral("采集失败：%1").arg(errText.isEmpty() ? QStringLiteral("未收到数据，请检查设备连接") : errText));
         }
     }
+    rest.clear(); // 释放对 m_data 共享缓冲的引用，便于 compactStorage 原地收缩
+    compactStorage();
     emit stateChanged();
     emit configChanged();
 }
@@ -1882,6 +1871,41 @@ void LogicManager::loadRawData(const QByteArray &data)
     emit statusChanged();
 }
 
+void LogicManager::appendSamplesIncremental(const QByteArray &chunk, bool flush)
+{
+    if (!chunk.isEmpty()) {
+        appendChunk(chunk);
+        ++m_dataVersion;
+    }
+    refreshDecode(flush);
+}
+
+void LogicManager::setRetainedItemLimit(int limit)
+{
+    m_itemLimit = qMax(0, limit);
+}
+
+qint64 LogicManager::storageCapacityBytes() const
+{
+    qint64 bytes = qint64(m_data.capacity()) + qint64(m_captureBuffer.capacity());
+    for (int ch = 0; ch < 8; ++ch)
+        bytes += qint64(m_edges[ch].capacity()) * qint64(sizeof(quint32));
+    bytes += qint64(m_items.capacity()) * qint64(sizeof(DecodedItem));
+    return bytes;
+}
+
+// 采集/解码结束后释放多余容量：QByteArray/QVector 增长后只会保留峰值容量，
+// 不压缩的话长时间运行会一直占着比当前数据大得多的内存。
+// 注意：只在没有其他 QByteArray 引用同一缓冲的时机调用（否则 squeeze 会触发整块拷贝）。
+void LogicManager::compactStorage()
+{
+    m_data.squeeze();
+    m_captureBuffer.squeeze();
+    for (int ch = 0; ch < 8; ++ch)
+        m_edges[ch].squeeze();
+    m_items.squeeze();
+}
+
 void LogicManager::clear()
 {
     if (m_capturing) {
@@ -1890,14 +1914,18 @@ void LogicManager::clear()
     }
     setData(QByteArray());
     m_items.clear();
-    m_decoded.clear();
+    m_decodeModel->clearAll();
     emit decodedChanged();
+    compactStorage();
     setStatus(m_demo ? QStringLiteral("演示数据已清空") : QStringLiteral("已清空，等待采集"));
 }
 
 void LogicManager::setData(const QByteArray &data)
 {
+    if (m_dataNotifyTimer.isActive())
+        m_dataNotifyTimer.stop();
     m_data = data;
+    m_engineValid = false; // 缓冲被整体替换：增量解码状态失效
     rebuildEdges();
     ++m_dataVersion;
     emit dataReset();
@@ -1919,6 +1947,40 @@ void LogicManager::rebuildEdges()
     for (int ch = 0; ch < 8; ++ch)
         m_initial[ch] = ((first >> ch) & 1) != 0;
     appendEdgesForSamples(p + 1, n - 1, 1u, first, m_edges);
+}
+
+// 丢弃最前面的 drop 个样本后同步跳变表：只需把各通道的边沿下标整体前移并去掉越界前缀，
+// 不必按字节重新扫描全部保留样本。落在被丢弃区间内（含紧邻新起点的下标 0 边沿）的边沿会被去掉，
+// 新起点的初始电平由 m_data[0] 决定。
+void LogicManager::trimEdgesFromFront(int drop)
+{
+    if (drop <= 0)
+        return;
+    const quint32 d = static_cast<quint32>(drop);
+    for (int ch = 0; ch < 8; ++ch) {
+        QVector<quint32> &e = m_edges[ch];
+        if (e.isEmpty())
+            continue;
+        auto it = std::upper_bound(e.begin(), e.end(), d);
+        const int cut = int(it - e.begin());
+        if (cut > 0)
+            e.remove(0, cut);
+        for (quint32 &v : e)
+            v -= d;
+    }
+    const quint8 first = m_data.isEmpty() ? 0 : static_cast<quint8>(m_data.at(0));
+    for (int ch = 0; ch < 8; ++ch)
+        m_initial[ch] = ((first >> ch) & 1) != 0;
+}
+
+void LogicManager::trimFrontSamples(int drop)
+{
+    drop = qBound(0, drop, m_data.size());
+    if (drop <= 0)
+        return;
+    m_data.remove(0, drop);
+    trimEdgesFromFront(drop);
+    m_engineValid = false; // 样本下标整体前移：增量状态失效，下次解析从头重建
 }
 
 void LogicManager::appendChunk(const QByteArray &chunk)
@@ -1955,7 +2017,7 @@ void LogicManager::appendData(const QByteArray &chunk)
     const bool overflow = chunk.size() > remaining;
     appendChunk(overflow ? chunk.left(remaining) : chunk);
     ++m_dataVersion;
-    emit dataChanged();
+    scheduleDataNotify();
     if (overflow) {
         m_stopping = true;
         if (m_directCapture && m_usbThread)
@@ -1965,10 +2027,33 @@ void LogicManager::appendData(const QByteArray &chunk)
     }
 }
 
+void LogicManager::scheduleDataNotify()
+{
+    if (!m_dataNotifyTimer.isActive())
+        m_dataNotifyTimer.start();
+}
+
+int LogicManager::decodeDelayMs() const
+{
+    int delay = 250;
+    if (m_capturing && (m_continuous || m_triggerStream)) {
+        if (m_engineValid) {
+            // 增量解析只处理新增数据：刷新间隔可以保持较小，仅按上次耗时略作自适应
+            return int(qBound<qint64>(qint64(120), qMax<qint64>(qint64(150), m_lastDecodeMs * 3 + 80), qint64(1000)));
+        }
+        // 增量状态无效（刚重置/裁剪后需要全量重建）：按数据量自适应拉长间隔，避免解码占满主线程
+        const qint64 bytes = m_data.size();
+        delay = int(qBound<qint64>(qint64(250), qint64(250) + (bytes / (512 * 1024)) * qint64(250), qint64(5000)));
+        if (m_lastDecodeMs > 0)
+            delay = int(qMax<qint64>(delay, qMin<qint64>(5000, m_lastDecodeMs * 2 + 50)));
+    }
+    return delay;
+}
+
 void LogicManager::scheduleDecode()
 {
     if (!m_decodeTimer.isActive())
-        m_decodeTimer.start();
+        m_decodeTimer.start(decodeDelayMs());
 }
 
 int LogicManager::bitAt(int ch, qint64 index) const
@@ -1978,83 +2063,168 @@ int LogicManager::bitAt(int ch, qint64 index) const
     return (static_cast<quint8>(m_data.at(static_cast<int>(index))) >> ch) & 1;
 }
 
-// ===================== 协议解码 =====================
+// ===================== 协议解码（增量） =====================
 
+LogicDecodeConfig LogicManager::buildDecodeConfig() const
+{
+    LogicDecodeConfig c;
+    c.sampleRate = sampleRate();
+    c.uartChannel = m_uartChannel;
+    c.uartBaud = baudRate();
+    c.uartEncoding = m_uartEncoding;
+    c.uartFormatIndex = m_uartFormatIndex;
+    c.modbusChannel = m_modbusChannel;
+    c.canChannel = m_canChannel;
+    c.canBaud = canBaudRate();
+    c.linChannel = m_linChannel;
+    c.i2sWs = m_i2sWs;
+    c.i2sBclk = m_i2sBclk;
+    c.i2sSd = m_i2sSd;
+    c.i2sWordIndex = m_i2sWordIndex;
+    c.i2sFormatIndex = m_i2sFormatIndex;
+    c.jtagTck = m_jtagTck;
+    c.jtagTms = m_jtagTms;
+    c.jtagTdi = m_jtagTdi;
+    c.jtagTdo = m_jtagTdo;
+    c.swdClk = m_swdClk;
+    c.swdIo = m_swdIo;
+    c.dmxChannel = m_dmxChannel;
+    c.hdlcChannel = m_hdlcChannel;
+    c.midiChannel = m_midiChannel;
+    c.smbusSda = m_smbusSda;
+    c.smbusScl = m_smbusScl;
+    c.oneWireChannel = m_oneWireChannel;
+    c.i2cSda = m_i2cSda;
+    c.i2cScl = m_i2cScl;
+    c.spiClk = m_spiClk;
+    c.spiMosi = m_spiMosi;
+    c.spiMiso = m_spiMiso;
+    c.spiCs = m_spiCs;
+    c.spiMode = m_spiMode;
+    return c;
+}
+
+// 解码条目按 (startSample, 解码器序号) 有序插入；正常流式追加时只需 push_back
+void LogicManager::appendItemOrdered(const LogicDecodedItem &it)
+{
+    auto less = [](const LogicDecodedItem &a, const LogicDecodedItem &b) {
+        if (a.startSample != b.startSample)
+            return a.startSample < b.startSample;
+        return a.order < b.order;
+    };
+    if (m_items.isEmpty() || !less(it, m_items.last())) {
+        m_items.append(it);
+        return;
+    }
+    const auto pos = std::upper_bound(m_items.begin(), m_items.end(), it, less);
+    m_items.insert(pos, it);
+}
+
+// 全量重新解码：清空增量状态与已有条目，对完整缓冲从头解析（切换配置 / 载入数据 / 采集结束）
 void LogicManager::decode()
 {
-    m_items.clear();
-    if (!m_data.isEmpty()) {
-        if (m_uartChannel >= 0 && m_uartChannel <= 7)
-            decodeUart(m_uartChannel, baudRate(), m_uartEncoding);
-        if (m_modbusChannel >= 0 && m_modbusChannel <= 7)
-            decodeModbus(m_modbusChannel, baudRate());
-        if (m_canChannel >= 0 && m_canChannel <= 7)
-            decodeCan(m_canChannel, canBaudRate());
-        if (m_linChannel >= 0 && m_linChannel <= 7)
-            decodeLin(m_linChannel, baudRate());
-        if (m_i2sWs >= 0 && m_i2sBclk >= 0 && m_i2sSd >= 0
-                && m_i2sWs != m_i2sBclk && m_i2sBclk != m_i2sSd && m_i2sWs != m_i2sSd)
-            decodeI2S(m_i2sWs, m_i2sBclk, m_i2sSd);
-        if (m_jtagTck >= 0 && m_jtagTms >= 0)
-            decodeJtag(m_jtagTck, m_jtagTms, m_jtagTdi, m_jtagTdo);
-        if (m_swdClk >= 0 && m_swdIo >= 0 && m_swdClk != m_swdIo)
-            decodeSwd(m_swdClk, m_swdIo);
-        if (m_dmxChannel >= 0 && m_dmxChannel <= 7)
-            decodeDmx(m_dmxChannel);
-        if (m_hdlcChannel >= 0 && m_hdlcChannel <= 7)
-            decodeHdlc(m_hdlcChannel, baudRate());
-        if (m_midiChannel >= 0 && m_midiChannel <= 7)
-            decodeMidi(m_midiChannel);
-        if (m_smbusSda >= 0 && m_smbusScl >= 0 && m_smbusSda != m_smbusScl)
-            decodeSmbus(m_smbusSda, m_smbusScl);
-        if (m_oneWireChannel >= 0 && m_oneWireChannel <= 7)
-            decodeOneWire(m_oneWireChannel);
-        if (m_i2cSda >= 0 && m_i2cScl >= 0 && m_i2cSda != m_i2cScl)
-            decodeI2C(m_i2cSda, m_i2cScl);
-        if (m_spiClk >= 0 && (m_spiMosi >= 0 || m_spiMiso >= 0))
-            decodeSPI(m_spiCs, m_spiClk, m_spiMosi, m_spiMiso);
+    m_engineValid = false;
+    refreshDecode(true);
+}
+
+// flush=false：增量解析新增数据（连续采集定时刷新）；flush=true：未决事务按“数据到此为止”收尾
+void LogicManager::refreshDecode(bool flush)
+{
+    QElapsedTimer decodeTimer;
+    decodeTimer.start();
+    const LogicDecodeConfig cfg = buildDecodeConfig();
+
+    if (m_data.isEmpty()) {
+        const bool hadItems = !m_items.isEmpty();
+        m_items.clear();
+        m_engine.reset();
+        m_engineConfig = cfg;
+        m_engineValid = true;
+        m_engineDataSize = 0;
+        if (hadItems) {
+            rebuildDecodedList();
+            emit decodedChanged();
+        }
+        m_lastDecodeMs = decodeTimer.elapsed();
+        return;
     }
-    std::stable_sort(m_items.begin(), m_items.end(), [](const DecodedItem &a, const DecodedItem &b) {
-        return a.startSample < b.startSample;
-    });
-    rebuildDecodedList();
-    emit decodedChanged();
+
+    bool full = false;
+    bool changed = false;
+    if (!m_engineValid || cfg != m_engineConfig || m_data.size() < m_engineDataSize) {
+        changed = !m_items.isEmpty();
+        m_items.clear();
+        m_engine.reset();
+        m_engineConfig = cfg;
+        m_engineValid = true;
+        m_engineDataSize = 0;
+        full = true;
+    }
+
+    QVector<LogicDecodedItem> batch;
+    m_engine.feed(m_data, m_edges, m_initial, cfg, flush, &batch);
+    m_engineDataSize = m_data.size();
+
+    if (!batch.isEmpty()) {
+        std::stable_sort(batch.begin(), batch.end(), [](const LogicDecodedItem &a, const LogicDecodedItem &b) {
+            if (a.startSample != b.startSample)
+                return a.startSample < b.startSample;
+            return a.order < b.order;
+        });
+        if (full) {
+            m_items = std::move(batch);
+        } else {
+            for (const LogicDecodedItem &it : batch)
+                appendItemOrdered(it);
+            // 长连续采集时解码条目持续累积：超过上限后成批丢弃最旧的条目（界面/搜索只展示最近部分）
+            if (m_itemLimit > 0 && m_items.size() > m_itemLimit) {
+                const int keep = qMax(1, m_itemLimit * 3 / 4);
+                m_items.remove(0, m_items.size() - keep);
+            }
+        }
+        changed = true;
+    }
+    if (changed) {
+        rebuildDecodedList();
+        emit decodedChanged();
+    }
+    m_lastDecodeMs = decodeTimer.elapsed();
 }
 
 void LogicManager::rebuildDecodedList()
 {
-    m_decoded.clear();
     const double sr = sampleRate();
-    if (sr <= 0.0)
-        return;
-    const QString needle = m_search.trimmed();
-    auto appendItem = [&](const DecodedItem &it) {
-        QVariantMap m;
-        m.insert(QStringLiteral("protocol"), it.protocol);
-        m.insert(QStringLiteral("label"), it.label);
-        m.insert(QStringLiteral("timeMs"), QString::number(it.startSample / sr * 1000.0, 'f', 3));
-        m.insert(QStringLiteral("widthUs"), QString::number((it.endSample - it.startSample) / sr * 1e6, 'f', 1));
-        m.insert(QStringLiteral("data"), it.text);
-        m.insert(QStringLiteral("startSample"), static_cast<qulonglong>(it.startSample));
-        m.insert(QStringLiteral("endSample"), static_cast<qulonglong>(it.endSample));
-        m_decoded.append(m);
-    };
-
-    if (needle.isEmpty()) {
+    QVector<LogicDecodeModel::Row> rows;
+    if (sr > 0.0) {
+        const QString needle = m_search.trimmed();
+        auto makeRow = [](const DecodedItem &it) {
+            LogicDecodeModel::Row r;
+            r.protocol = it.protocol;
+            r.label = it.label;
+            r.data = it.text;
+            r.startSample = static_cast<qint64>(it.startSample);
+            r.endSample = static_cast<qint64>(it.endSample);
+            return r;
+        };
         const int total = m_items.size();
-        const int start = qMax(0, total - kMaxDecodedRows);
-        for (int i = start; i < total; ++i)
-            appendItem(m_items.at(i));
-    } else {
-        for (const DecodedItem &it : m_items) {
-            if (m_decoded.size() >= kMaxDecodedRows)
-                break;
-            if (it.text.contains(needle, Qt::CaseInsensitive)
-                || it.label.contains(needle, Qt::CaseInsensitive)
-                || it.protocol.contains(needle, Qt::CaseInsensitive))
-                appendItem(it);
+        if (needle.isEmpty()) {
+            const int start = qMax(0, total - kMaxDecodedRows);
+            rows.reserve(total - start);
+            for (int i = start; i < total; ++i)
+                rows.append(makeRow(m_items.at(i)));
+        } else {
+            rows.reserve(qMin(total, kMaxDecodedRows));
+            for (const LogicDecodedItem &it : m_items) {
+                if (rows.size() >= kMaxDecodedRows)
+                    break;
+                if (it.text.contains(needle, Qt::CaseInsensitive)
+                    || it.label.contains(needle, Qt::CaseInsensitive)
+                    || it.protocol.contains(needle, Qt::CaseInsensitive))
+                    rows.append(makeRow(it));
+            }
         }
     }
+    m_decodeModel->syncFrom(rows, sr);
 }
 
 void LogicManager::setSearch(const QString &text)
@@ -2064,1471 +2234,6 @@ void LogicManager::setSearch(const QString &text)
     m_search = text;
     rebuildDecodedList();
     emit decodedChanged();
-}
-
-void LogicManager::decodeUart(int ch, int baud, int encoding)
-{
-    const double sr = sampleRate();
-    if (baud <= 0 || sr <= 0.0)
-        return;
-    const double bitSamples = sr / baud;
-    if (bitSamples < 2.0)
-        return;
-
-    const UartFrameSpec spec = kUartFrames[qBound(0, m_uartFormatIndex, kUartFrameCount - 1)];
-    const int dataBits = spec.dataBits;
-    const int parity = spec.parity;
-    const int stopBits = spec.stopBits;
-    const int parityPos = 1 + dataBits;
-    const int stopPos = 1 + dataBits + (parity ? 1 : 0);
-    const int frameBits = stopPos + stopBits;
-    const int valueMask = (1 << dataBits) - 1;
-
-    const auto &edges = m_edges[ch];
-    const qint64 n = m_data.size();
-    QVector<DecodedItem> raw;
-    qint64 lastProcessed = -1;
-    for (quint32 e32 : edges) {
-        const qint64 e = e32;
-        if (e <= lastProcessed)
-            continue;
-        if (bitAt(ch, e) != 0)
-            continue; // 仅处理下降沿（起始位）
-        const qint64 mid = qRound64(e + bitSamples * 0.5);
-        if (mid >= n || bitAt(ch, mid) != 0)
-            continue;
-        int val = 0;
-        bool ok = true;
-        for (int b = 0; b < dataBits; ++b) {
-            const qint64 si = qRound64(e + bitSamples * (1.5 + b));
-            if (si >= n) {
-                ok = false;
-                break;
-            }
-            val |= (bitAt(ch, si) << b);
-        }
-        val &= valueMask;
-        if (ok && parity) {
-            const qint64 pi = qRound64(e + bitSamples * (0.5 + parityPos));
-            if (pi >= n) {
-                ok = false;
-            } else {
-                int ones = 0;
-                for (int b = 0; b < dataBits; ++b)
-                    ones += (val >> b) & 1;
-                const int expected = (parity == 1) ? (ones & 1) : ((ones & 1) ^ 1);
-                if (bitAt(ch, pi) != expected)
-                    ok = false; // 校验位不匹配：丢弃该字节
-            }
-        }
-        qint64 lastStop = -1;
-        if (ok) {
-            for (int s = 0; s < stopBits; ++s) {
-                lastStop = qRound64(e + bitSamples * (0.5 + stopPos + s));
-                if (lastStop >= n || bitAt(ch, lastStop) != 1) {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if (!ok)
-            continue;
-        DecodedItem it;
-        it.protocol = QStringLiteral("UART");
-        it.label = QStringLiteral("D%1").arg(ch);
-        it.channel = ch;
-        it.kind = QStringLiteral("uart");
-        it.startSample = static_cast<quint64>(e);
-        it.endSample = static_cast<quint64>(qRound64(e + bitSamples * frameBits));
-        it.value = val;
-        raw.append(it);
-        lastProcessed = lastStop;
-    }
-    if (raw.isEmpty())
-        return;
-
-    if (encoding == 2) {
-        for (DecodedItem &it : raw) {
-            it.text = hexByte(it.value, true);
-            m_items.append(it);
-        }
-        return;
-    }
-
-    int i = 0;
-    while (i < raw.size()) {
-        const int b = raw.at(i).value;
-        int charLen = 1;
-        if (encoding == 0) { // UTF-8
-            if (b >= 0xF0 && b <= 0xF7) charLen = 4;
-            else if (b >= 0xE0 && b <= 0xEF) charLen = 3;
-            else if (b >= 0xC0 && b <= 0xDF) charLen = 2;
-        } else { // GBK
-            if (b >= 0x81 && b <= 0xFE) charLen = 2;
-        }
-
-        bool combined = false;
-        if (charLen > 1 && i + charLen <= raw.size()) {
-            bool adjacent = true;
-            const double unit = qMax(1.0, double(raw.at(i).endSample - raw.at(i).startSample));
-            for (int k = 1; k < charLen; ++k) {
-                const double gap = double(raw.at(i + k).startSample) - double(raw.at(i + k - 1).endSample);
-                if (gap > unit * 1.5) {
-                    adjacent = false;
-                    break;
-                }
-            }
-            if (adjacent) {
-                QByteArray bytes;
-                for (int k = 0; k < charLen; ++k)
-                    bytes.append(static_cast<char>(raw.at(i + k).value));
-                QString decoded;
-                if (encoding == 0) {
-                    QStringDecoder dec(QStringConverter::Utf8);
-                    decoded = dec(bytes);
-                } else {
-                    QStringDecoder dec(QStringConverter::System);
-                    decoded = dec(bytes);
-                }
-                if (!decoded.isEmpty() && !decoded.contains(QChar::ReplacementCharacter)) {
-                    DecodedItem it = raw.at(i);
-                    it.endSample = raw.at(i + charLen - 1).endSample;
-                    it.text = decoded;
-                    m_items.append(it);
-                    i += charLen;
-                    combined = true;
-                }
-            }
-        }
-        if (!combined) {
-            DecodedItem it = raw.at(i);
-            it.text = escapeByte(it.value);
-            m_items.append(it);
-            ++i;
-        }
-    }
-}
-
-void LogicManager::decodeOneWire(int ch)
-{
-    const double sr = sampleRate();
-    if (sr < 100000.0)
-        return; // 采样率不足以分辨 1-Wire 时隙
-    const double usPerSample = 1e6 / sr;
-    const auto &edges = m_edges[ch];
-    if (edges.isEmpty())
-        return;
-    const QString label = QStringLiteral("D%1").arg(ch);
-    int bitCount = 0;
-    int curByte = 0;
-    quint64 byteStart = 0;
-    bool expectPresence = false;
-    quint64 resetEnd = 0;
-
-    for (size_t i = 0; i < edges.size(); ++i) {
-        const quint64 e0 = edges[i];
-        if (bitAt(ch, static_cast<qint64>(e0)) != 0)
-            continue; // 只从下降沿开始看一个低电平脉冲
-        if (i + 1 >= edges.size())
-            break;
-        const quint64 e1 = edges[i + 1];
-        if (bitAt(ch, static_cast<qint64>(e1)) == 0)
-            continue;
-        ++i; // 跳过配对上升沿
-        const double lowUs = double(e1 - e0) * usPerSample;
-
-        if (lowUs >= 300.0) {
-            // Reset 脉冲：结束当前字节，等待从机的 Presence 脉冲
-            bitCount = 0;
-            curByte = 0;
-            DecodedItem it;
-            it.protocol = QStringLiteral("1-Wire");
-            it.label = label;
-            it.channel = ch;
-            it.kind = QStringLiteral("reset");
-            it.startSample = e0;
-            it.endSample = e1;
-            it.text = QStringLiteral("R");
-            m_items.append(it);
-            expectPresence = true;
-            resetEnd = e1;
-            continue;
-        }
-        if (expectPresence) {
-            expectPresence = false;
-            const double gapUs = double(e0 - resetEnd) * usPerSample;
-            if (gapUs <= 120.0 && lowUs >= 30.0) {
-                DecodedItem it;
-                it.protocol = QStringLiteral("1-Wire");
-                it.label = label;
-                it.channel = ch;
-                it.kind = QStringLiteral("presence");
-                it.startSample = e0;
-                it.endSample = e1;
-                it.text = QStringLiteral("P");
-                m_items.append(it);
-                continue;
-            }
-        }
-        // 数据时隙：标准速率下低电平 ≥30 µs 为 0，否则为 1（LSB 先行）
-        const int bit = (lowUs >= 30.0) ? 0 : 1;
-        if (bitCount == 0)
-            byteStart = e0;
-        curByte |= (bit << bitCount);
-        ++bitCount;
-        if (bitCount == 8) {
-            DecodedItem it;
-            it.protocol = QStringLiteral("1-Wire");
-            it.label = label;
-            it.channel = ch;
-            it.kind = QStringLiteral("data");
-            it.value = curByte;
-            it.startSample = byteStart;
-            it.endSample = e1;
-            it.text = hexByte(curByte, true);
-            m_items.append(it);
-            bitCount = 0;
-            curByte = 0;
-        }
-    }
-}
-
-void LogicManager::decodeI2C(int sdaCh, int sclCh)
-{
-    struct Ev {
-        quint32 index;
-        int type; // 0 = sda, 1 = scl
-        int state;
-    };
-    QVector<Ev> events;
-    const auto &sdaEdges = m_edges[sdaCh];
-    const auto &sclEdges = m_edges[sclCh];
-    events.reserve(sdaEdges.size() + sclEdges.size());
-    for (quint32 e : sdaEdges)
-        events.append({e, 0, bitAt(sdaCh, e)});
-    for (quint32 e : sclEdges)
-        events.append({e, 1, bitAt(sclCh, e)});
-    std::stable_sort(events.begin(), events.end(), [](const Ev &a, const Ev &b) {
-        if (a.index != b.index)
-            return a.index < b.index;
-        return a.type > b.type; // 同一采样点：SCL 边沿先于 SDA 变化
-    });
-
-    int sda = initialBit(sdaCh) ? 1 : 0;
-    int scl = initialBit(sclCh) ? 1 : 0;
-    bool inTransaction = false;
-    int bitCount = 0;
-    int curByte = 0;
-    quint64 startByteSample = 0;
-
-    const QString label = QStringLiteral("D%1").arg(sdaCh);
-    for (const Ev &ev : events) {
-        if (ev.type == 0) sda = ev.state; else scl = ev.state;
-        const quint64 idx = ev.index;
-        if (ev.type == 0 && ev.state == 0 && scl == 1) {
-            inTransaction = true;
-            bitCount = 0;
-            curByte = 0;
-            DecodedItem it;
-            it.protocol = QStringLiteral("I2C");
-            it.label = label;
-            it.channel = sdaCh;
-            it.kind = QStringLiteral("start");
-            it.startSample = idx > 10 ? idx - 10 : 0;
-            it.endSample = idx + 10;
-            it.text = QStringLiteral("S");
-            m_items.append(it);
-        } else if (ev.type == 0 && ev.state == 1 && scl == 1) {
-            if (inTransaction) {
-                inTransaction = false;
-                DecodedItem it;
-                it.protocol = QStringLiteral("I2C");
-                it.label = label;
-                it.channel = sdaCh;
-                it.kind = QStringLiteral("stop");
-                it.startSample = idx > 10 ? idx - 10 : 0;
-                it.endSample = idx + 10;
-                it.text = QStringLiteral("P");
-                m_items.append(it);
-            }
-        } else if (ev.type == 1 && ev.state == 1 && inTransaction) {
-            if (bitCount == 0)
-                startByteSample = idx;
-            if (bitCount < 8) {
-                curByte = (curByte << 1) | sda;
-                ++bitCount;
-            } else {
-                const bool ack = (sda == 0);
-                DecodedItem it;
-                it.protocol = QStringLiteral("I2C");
-                it.label = label;
-                it.channel = sdaCh;
-                it.kind = QStringLiteral("data");
-                it.value = curByte;
-                it.startSample = startByteSample;
-                it.endSample = idx;
-                it.text = hexByte(curByte, true) + (ack ? QStringLiteral(" (A)") : QStringLiteral(" (N)"));
-                m_items.append(it);
-                bitCount = 0;
-                curByte = 0;
-            }
-        }
-    }
-}
-
-void LogicManager::decodeSPI(int csCh, int clkCh, int mosiCh, int misoCh)
-{
-    struct Ev {
-        quint32 index;
-        int type; // 0 = cs, 1 = clk
-        int state;
-    };
-    QVector<Ev> events;
-    if (csCh >= 0) {
-        for (quint32 e : m_edges[csCh])
-            events.append({e, 0, bitAt(csCh, e)});
-    }
-    for (quint32 e : m_edges[clkCh])
-        events.append({e, 1, bitAt(clkCh, e)});
-    std::stable_sort(events.begin(), events.end(), [](const Ev &a, const Ev &b) {
-        if (a.index != b.index)
-            return a.index < b.index;
-        return a.type < b.type;
-    });
-
-    int cs = csCh >= 0 ? (initialBit(csCh) ? 1 : 0) : 0;
-    int bitCount = 0;
-    int mosiByte = 0;
-    int misoByte = 0;
-    quint64 startByteSample = 0;
-    const int overlay = mosiCh >= 0 ? mosiCh : (misoCh >= 0 ? misoCh : clkCh);
-    const QString label = QStringLiteral("D%1").arg(overlay);
-    // SPI 模式 0..3 决定采样沿：CPHA=0 在首个跳变沿采样，CPHA=1 在第二个跳变沿采样
-    const int spiMode = qBound(0, m_spiMode, 3);
-    const int cpol = (spiMode >> 1) & 1;
-    const int cpha = spiMode & 1;
-    const int sampleClkLevel = (cpha == 0) ? (1 - cpol) : cpol;
-
-    for (const Ev &ev : events) {
-        if (ev.type == 0) {
-            cs = ev.state;
-            if (cs == 1)
-                bitCount = 0;
-        } else {
-            const int clk = ev.state;
-            if (cs == 0 && clk == sampleClkLevel) {
-                if (bitCount == 0)
-                    startByteSample = ev.index;
-                const int mosi = mosiCh >= 0 ? bitAt(mosiCh, ev.index) : 0;
-                const int miso = misoCh >= 0 ? bitAt(misoCh, ev.index) : 0;
-                mosiByte = (mosiByte << 1) | mosi;
-                misoByte = (misoByte << 1) | miso;
-                ++bitCount;
-                if (bitCount == 8) {
-                    DecodedItem it;
-                    it.protocol = QStringLiteral("SPI");
-                    it.label = label;
-                    it.channel = overlay;
-                    it.kind = QStringLiteral("data");
-                    it.value = mosiByte;
-                    it.startSample = startByteSample;
-                    it.endSample = ev.index;
-                    it.text = QStringLiteral("M:%1 S:%2").arg(byteText(mosiByte), byteText(misoByte));
-                    m_items.append(it);
-                    bitCount = 0;
-                    mosiByte = 0;
-                    misoByte = 0;
-                }
-            }
-        }
-    }
-}
-
-void LogicManager::decodeModbus(int ch, int baud)
-{
-    const double sr = sampleRate();
-    if (baud <= 0 || sr <= 0.0)
-        return;
-    const double bitSamples = sr / baud;
-    if (bitSamples < 2.0)
-        return;
-    const UartFrameSpec spec = kUartFrames[qBound(0, m_uartFormatIndex, kUartFrameCount - 1)];
-    const int dataBits = spec.dataBits;
-    const int parity = spec.parity;
-    const int stopBits = spec.stopBits;
-    const int parityPos = 1 + dataBits;
-    const int stopPos = 1 + dataBits + (parity ? 1 : 0);
-    const int frameBits = stopPos + stopBits;
-    const int valueMask = (1 << dataBits) - 1;
-    const auto &edges = m_edges[ch];
-    const qint64 n = m_data.size();
-
-    struct MbByte {
-        quint8 value;
-        qint64 start;
-        qint64 end;
-    };
-    QVector<MbByte> bytes;
-    qint64 lastProcessed = -1;
-    for (quint32 e32 : edges) {
-        const qint64 e = e32;
-        if (e <= lastProcessed)
-            continue;
-        if (bitAt(ch, e) != 0)
-            continue;
-        const qint64 mid = qRound64(e + bitSamples * 0.5);
-        if (mid >= n || bitAt(ch, mid) != 0)
-            continue;
-        int val = 0;
-        bool ok = true;
-        for (int b = 0; b < dataBits; ++b) {
-            const qint64 si = qRound64(e + bitSamples * (1.5 + b));
-            if (si >= n) {
-                ok = false;
-                break;
-            }
-            val |= (bitAt(ch, si) << b);
-        }
-        val &= valueMask;
-        if (ok && parity) {
-            const qint64 pi = qRound64(e + bitSamples * (0.5 + parityPos));
-            if (pi >= n) {
-                ok = false;
-            } else {
-                int ones = 0;
-                for (int b = 0; b < dataBits; ++b)
-                    ones += (val >> b) & 1;
-                const int expected = (parity == 1) ? (ones & 1) : ((ones & 1) ^ 1);
-                if (bitAt(ch, pi) != expected)
-                    ok = false;
-            }
-        }
-        qint64 lastStop = -1;
-        if (ok) {
-            for (int s = 0; s < stopBits; ++s) {
-                lastStop = qRound64(e + bitSamples * (0.5 + stopPos + s));
-                if (lastStop >= n || bitAt(ch, lastStop) != 1) {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if (!ok)
-            continue;
-        MbByte mb;
-        mb.value = static_cast<quint8>(val & 0xFF);
-        mb.start = e;
-        mb.end = qRound64(e + bitSamples * frameBits);
-        bytes.append(mb);
-        lastProcessed = lastStop;
-    }
-    if (bytes.isEmpty())
-        return;
-
-    const QString label = QStringLiteral("D%1").arg(ch);
-    const double gapLimit = 3.5 * frameBits * bitSamples; // Modbus RTU 帧间隔 ≥ 3.5 字符
-    auto funcName = [](int f) -> QString {
-        switch (f) {
-        case 0x01: return QStringLiteral("读线圈");
-        case 0x02: return QStringLiteral("读离散输入");
-        case 0x03: return QStringLiteral("读保持寄存器");
-        case 0x04: return QStringLiteral("读输入寄存器");
-        case 0x05: return QStringLiteral("写单个线圈");
-        case 0x06: return QStringLiteral("写单个寄存器");
-        case 0x0F: return QStringLiteral("写多个线圈");
-        case 0x10: return QStringLiteral("写多个寄存器");
-        default: return QStringLiteral("功能 0x%1").arg(f, 2, 16, QLatin1Char('0')).toUpper();
-        }
-    };
-    auto flush = [&](int from, int to) {
-        const int len = to - from;
-        if (len < 4 || len > 256)
-            return;
-        QByteArray frame;
-        frame.reserve(len);
-        for (int i = from; i < to; ++i)
-            frame.append(static_cast<char>(bytes.at(i).value));
-        quint16 crc = 0xFFFF;
-        for (int i = 0; i < len - 2; ++i) {
-            crc ^= static_cast<quint8>(frame.at(i));
-            for (int b = 0; b < 8; ++b)
-                crc = (crc & 1) ? static_cast<quint16>((crc >> 1) ^ 0xA001) : static_cast<quint16>(crc >> 1);
-        }
-        const quint16 rxCrc = static_cast<quint16>(static_cast<quint8>(frame.at(len - 2))
-                                                   | (static_cast<quint16>(static_cast<quint8>(frame.at(len - 1))) << 8));
-        const bool ok = (crc == rxCrc);
-        const int addr = static_cast<quint8>(frame.at(0));
-        const int func = static_cast<quint8>(frame.at(1));
-        DecodedItem it;
-        it.protocol = QStringLiteral("Modbus");
-        it.label = label;
-        it.channel = ch;
-        it.kind = QStringLiteral("modbus");
-        it.startSample = static_cast<quint64>(bytes.at(from).start);
-        it.endSample = static_cast<quint64>(bytes.at(to - 1).end);
-        it.value = addr;
-        it.valid = ok;
-        QString text;
-        if (func & 0x80) {
-            text = QStringLiteral("从站 %1 · 异常响应 功能 0x%2")
-                       .arg(hexByte(addr, true))
-                       .arg(func & 0x7F, 2, 16, QLatin1Char('0')).toUpper();
-            if (len >= 5)
-                text += QStringLiteral(" · 异常码 0x%1").arg(static_cast<quint8>(frame.at(2)), 2, 16, QLatin1Char('0')).toUpper();
-        } else {
-            text = QStringLiteral("从站 %1 · 0x%2 %3 · %4 字节")
-                       .arg(hexByte(addr, true))
-                       .arg(func, 2, 16, QLatin1Char('0'))
-                       .arg(funcName(func))
-                       .arg(len);
-        }
-        text += ok ? QStringLiteral(" · CRC OK") : QStringLiteral(" · CRC 错误");
-        it.text = text;
-        m_items.append(it);
-    };
-
-    int groupStart = 0;
-    for (int i = 1; i < bytes.size(); ++i) {
-        const double gap = double(bytes.at(i).start - bytes.at(i - 1).end);
-        if (gap > gapLimit) {
-            flush(groupStart, i);
-            groupStart = i;
-        }
-    }
-    flush(groupStart, bytes.size());
-}
-
-void LogicManager::decodeCan(int ch, int baud)
-{
-    const double sr = sampleRate();
-    if (baud <= 0 || sr <= 0.0)
-        return;
-    const double bitSamples = sr / baud;
-    if (bitSamples < 4.0)
-        return; // 采样率至少为波特率的 4 倍
-    const qint64 n = m_data.size();
-    if (n < qint64(bitSamples * 20))
-        return;
-    const auto &edges = m_edges[ch];
-    const QString label = QStringLiteral("D%1").arg(ch);
-
-    auto decodeAt = [&](qint64 startSample, QString *text, int *idOut, bool *validOut, qint64 *endSample) -> bool {
-        auto readBit = [&](qint64 rawIdx) -> int {
-            const qint64 s = startSample + qRound64(rawIdx * bitSamples + bitSamples * 0.5);
-            if (s < 0 || s >= n)
-                return -1;
-            return bitAt(ch, s);
-        };
-        qint64 rawIdx = 0;
-        int same = 0;
-        int last = -1;
-        auto nextDataBit = [&](int *out) -> bool {
-            if (same >= 5) {
-                ++rawIdx; // 跳过填充位
-                same = 0;
-                last = -1;
-            }
-            const int b = readBit(rawIdx++);
-            if (b < 0)
-                return false;
-            if (b == last)
-                ++same;
-            else {
-                last = b;
-                same = 1;
-            }
-            *out = b;
-            return true;
-        };
-
-        QVector<int> bits;
-        int b = -1;
-        if (!nextDataBit(&b) || b != 0)
-            return false; // SOF 必须为显性 0
-        bits.append(b);
-        quint32 id = 0;
-        for (int i = 0; i < 11; ++i) {
-            if (!nextDataBit(&b))
-                return false;
-            bits.append(b);
-            id = (id << 1) | quint32(b);
-        }
-        int rtrOrSrr = 0;
-        int ide = 0;
-        if (!nextDataBit(&rtrOrSrr) || !nextDataBit(&ide))
-            return false;
-        bits.append(rtrOrSrr);
-        bits.append(ide);
-        int rtr = 0;
-        if (ide == 0) {
-            rtr = rtrOrSrr;
-        } else {
-            for (int i = 0; i < 18; ++i) {
-                if (!nextDataBit(&b))
-                    return false;
-                bits.append(b);
-                id = (id << 1) | quint32(b);
-            }
-            if (!nextDataBit(&rtr))
-                return false;
-            bits.append(rtr);
-            if (!nextDataBit(&b))
-                return false;
-            bits.append(b); // r1
-        }
-        if (!nextDataBit(&b))
-            return false;
-        bits.append(b); // r0
-        int dlc = 0;
-        for (int i = 0; i < 4; ++i) {
-            if (!nextDataBit(&b))
-                return false;
-            bits.append(b);
-            dlc = (dlc << 1) | b;
-        }
-        if (dlc > 8)
-            return false;
-        const int dataStart = bits.size();
-        for (int i = 0; i < dlc * 8; ++i) {
-            if (!nextDataBit(&b))
-                return false;
-            bits.append(b);
-        }
-        quint16 crcRx = 0;
-        for (int i = 0; i < 15; ++i) {
-            if (!nextDataBit(&b))
-                return false;
-            bits.append(b);
-            crcRx = static_cast<quint16>((crcRx << 1) | b);
-        }
-        const QVector<int> crcInput = bits.mid(0, bits.size() - 15);
-        const bool crcOk = (canCrc15(crcInput) == crcRx);
-
-        if (same >= 5)
-            ++rawIdx; // 最后一个 CRC 位后可能还有填充位
-        const int crcDelim = readBit(rawIdx++);
-        const int ackSlot = readBit(rawIdx++);
-        Q_UNUSED(ackSlot);
-        const int ackDelim = readBit(rawIdx++);
-        bool eofOk = true;
-        for (int i = 0; i < 7; ++i) {
-            if (readBit(rawIdx++) != 1) {
-                eofOk = false;
-                break;
-            }
-        }
-        if (crcDelim != 1 || ackDelim != 1 || !eofOk)
-            return false;
-
-        QStringList dataHex;
-        for (int i = 0; i < dlc; ++i) {
-            int v = 0;
-            for (int k = 0; k < 8; ++k)
-                v = (v << 1) | bits.at(dataStart + i * 8 + k);
-            dataHex << QStringLiteral("%1").arg(v, 2, 16, QLatin1Char('0')).toUpper();
-        }
-        const QString idText = ide
-                ? QStringLiteral("0x") + QString::number(quint64(id), 16).toUpper().rightJustified(8, QLatin1Char('0'))
-                : QStringLiteral("0x") + QString::number(quint64(id), 16).toUpper().rightJustified(3, QLatin1Char('0'));
-        QString t = QStringLiteral("%1 %2")
-                        .arg(ide ? QStringLiteral("CAN 扩展帧") : QStringLiteral("CAN 标准帧"), idText);
-        if (rtr)
-            t += QStringLiteral(" · 远程帧 DLC=%1").arg(dlc);
-        else
-            t += QStringLiteral(" · %1 字节%2")
-                     .arg(dlc)
-                     .arg(dlc > 0 ? QStringLiteral(" ") + dataHex.join(QLatin1Char(' ')) : QString());
-        t += crcOk ? QStringLiteral(" · CRC OK") : QStringLiteral(" · CRC 错误");
-        *text = t;
-        *idOut = int(id);
-        *validOut = crcOk;
-        *endSample = startSample + qRound64(rawIdx * bitSamples + bitSamples * 0.5);
-        return true;
-    };
-
-    int i = 0;
-    while (i < edges.size()) {
-        const qint64 e = edges.at(i++);
-        if (bitAt(ch, e) != 0)
-            continue; // 仅从下降沿（显性位起点）尝试
-        const qint64 prevSample = e - qRound64(bitSamples * 0.5);
-        if (prevSample < 0 || bitAt(ch, prevSample) != 1)
-            continue; // SOF 前应为隐性空闲
-        QString text;
-        int id = 0;
-        bool valid = false;
-        qint64 endS = e;
-        if (decodeAt(e, &text, &id, &valid, &endS)) {
-            DecodedItem it;
-            it.protocol = QStringLiteral("CAN");
-            it.label = label;
-            it.channel = ch;
-            it.kind = QStringLiteral("can");
-            it.startSample = static_cast<quint64>(e);
-            it.endSample = static_cast<quint64>(qMin(endS, n - 1));
-            it.value = id;
-            it.valid = valid;
-            it.text = text;
-            m_items.append(it);
-            while (i < edges.size() && qint64(edges.at(i)) <= endS)
-                ++i;
-        }
-    }
-}
-
-void LogicManager::decodeLin(int ch, int baud)
-{
-    const double sr = sampleRate();
-    if (baud <= 0 || sr <= 0.0)
-        return;
-    const double bitSamples = sr / baud;
-    if (bitSamples < 4.0)
-        return;
-    const qint64 n = m_data.size();
-    const auto &edges = m_edges[ch];
-    const QString label = QStringLiteral("D%1").arg(ch);
-
-    struct LinBreak {
-        qint64 start;
-        qint64 end;
-    };
-    QVector<LinBreak> breaks;
-    for (size_t idx = 0; idx < edges.size();) {
-        const qint64 e = edges.at(idx);
-        if (bitAt(ch, e) != 0) {
-            ++idx;
-            continue;
-        }
-        if (idx + 1 >= edges.size())
-            break;
-        const qint64 r = edges.at(idx + 1);
-        if (bitAt(ch, r) != 1) {
-            idx += 2;
-            continue;
-        }
-        if (double(r - e) >= 11.0 * bitSamples)
-            breaks.append({e, r});
-        idx += 2;
-    }
-    if (breaks.isEmpty())
-        return;
-
-    auto sampleByteAt = [&](qint64 startSample, int *outValue, qint64 *outEnd) -> bool {
-        const qint64 mid = qRound64(startSample + bitSamples * 0.5);
-        if (mid >= n || bitAt(ch, mid) != 0)
-            return false;
-        int val = 0;
-        for (int i = 0; i < 8; ++i) {
-            const qint64 s = qRound64(startSample + bitSamples * (1.5 + i));
-            if (s >= n)
-                return false;
-            if (bitAt(ch, s))
-                val |= (1 << i);
-        }
-        const qint64 stop = qRound64(startSample + bitSamples * 9.5);
-        if (stop >= n || bitAt(ch, stop) != 1)
-            return false;
-        *outValue = val;
-        *outEnd = stop;
-        return true;
-    };
-
-    for (int bi = 0; bi < breaks.size(); ++bi) {
-        const LinBreak &br = breaks.at(bi);
-        const qint64 regionEnd = (bi + 1 < breaks.size()) ? breaks.at(bi + 1).start : n;
-        struct LinByte {
-            int value;
-            qint64 start;
-            qint64 end;
-        };
-        QVector<LinByte> bytes;
-        size_t ei = 0;
-        while (ei < edges.size() && edges.at(ei) < quint32(br.end))
-            ++ei;
-        qint64 cursor = br.end;
-        while (ei < edges.size()) {
-            const qint64 e = edges.at(ei);
-            if (e >= regionEnd)
-                break;
-            if (bitAt(ch, e) != 0 || e < cursor) {
-                ++ei;
-                continue;
-            }
-            int val = 0;
-            qint64 endS = 0;
-            if (sampleByteAt(e, &val, &endS)) {
-                bytes.append({val, e, endS});
-                cursor = endS;
-                while (ei < edges.size() && edges.at(ei) <= quint32(endS))
-                    ++ei;
-            } else {
-                ++ei;
-            }
-        }
-        if (bytes.size() < 4 || bytes.at(0).value != 0x55)
-            continue; // 需要 Sync 0x55 + PID + 至少 1 数据 + 校验
-        const int pid = bytes.at(1).value;
-        const int id = pid & 0x3F;
-        const int p0 = (pid >> 6) & 1;
-        const int p1 = (pid >> 7) & 1;
-        const int calcP0 = ((id >> 0) ^ (id >> 1) ^ (id >> 2) ^ (id >> 4)) & 1;
-        const int calcP1 = (~((id >> 1) ^ (id >> 3) ^ (id >> 4) ^ (id >> 5))) & 1;
-        const bool pidOk = (p0 == calcP0 && p1 == calcP1);
-        const int total = bytes.size();
-        const int dataCount = total - 3;
-        if (dataCount < 1 || dataCount > 8)
-            continue;
-        const int checksum = bytes.at(total - 1).value;
-        quint8 sumClassic = 0;
-        quint8 sumEnhanced = static_cast<quint8>(pid);
-        QStringList dataHex;
-        for (int k = 0; k < dataCount; ++k) {
-            const int dv = bytes.at(2 + k).value;
-            sumClassic = static_cast<quint8>(sumClassic + static_cast<quint8>(dv));
-            sumEnhanced = static_cast<quint8>(sumEnhanced + static_cast<quint8>(dv));
-            dataHex << QStringLiteral("%1").arg(dv, 2, 16, QLatin1Char('0')).toUpper();
-        }
-        const int classic = static_cast<quint8>(~sumClassic);
-        const int enhanced = static_cast<quint8>(~sumEnhanced);
-        const bool classicOk = (classic == checksum);
-        const bool enhancedOk = (enhanced == checksum);
-        DecodedItem it;
-        it.protocol = QStringLiteral("LIN");
-        it.label = label;
-        it.channel = ch;
-        it.kind = QStringLiteral("lin");
-        it.startSample = static_cast<quint64>(br.start);
-        it.endSample = static_cast<quint64>(qMin(bytes.at(total - 1).end + qRound64(bitSamples * 0.5), n - 1));
-        it.value = id;
-        it.valid = pidOk && (classicOk || enhancedOk);
-        QString text = QStringLiteral("ID %1 · 数据 %2 · %3")
-                           .arg(QStringLiteral("0x") + QString::number(id, 16).toUpper().rightJustified(2, QLatin1Char('0')),
-                                dataHex.join(QLatin1Char(' ')),
-                                enhancedOk ? QStringLiteral("校验 OK（增强）")
-                                           : (classicOk ? QStringLiteral("校验 OK（经典）")
-                                                        : QStringLiteral("校验错误 0x") + QString::number(checksum, 16).toUpper().rightJustified(2, QLatin1Char('0'))));
-        if (!pidOk)
-            text = QStringLiteral("PID 校验错误 · ") + text;
-        it.text = text;
-        m_items.append(it);
-    }
-}
-
-void LogicManager::decodeI2S(int wsCh, int bclkCh, int sdCh)
-{
-    const int wordBits = m_i2sWordIndex == 0 ? 16 : (m_i2sWordIndex == 1 ? 24 : 32);
-    const bool leftJustified = (m_i2sFormatIndex == 1);
-    struct Ev {
-        quint32 index;
-        int type; // 0 = WS, 1 = BCLK 上升沿
-        int state;
-    };
-    QVector<Ev> events;
-    for (quint32 e : m_edges[wsCh])
-        events.append({e, 0, bitAt(wsCh, e)});
-    for (quint32 e : m_edges[bclkCh]) {
-        if (bitAt(bclkCh, e) == 1)
-            events.append({e, 1, 1});
-    }
-    std::stable_sort(events.begin(), events.end(), [](const Ev &a, const Ev &b) {
-        if (a.index != b.index)
-            return a.index < b.index;
-        return a.type < b.type; // WS 变化先于同点 BCLK
-    });
-    int ws = initialBit(wsCh) ? 1 : 0;
-    bool haveWord = false;
-    bool skippedFirst = false;
-    int bitPos = 0;
-    quint32 word = 0;
-    int wordChannel = ws;
-    quint64 wordStart = 0;
-    const QString label = QStringLiteral("D%1").arg(sdCh);
-    for (const Ev &ev : events) {
-        if (ev.type == 0) {
-            ws = ev.state;
-            wordChannel = ws;
-            word = 0;
-            bitPos = 0;
-            haveWord = true;
-            skippedFirst = false;
-            wordStart = ev.index;
-            continue;
-        }
-        if (!haveWord)
-            continue;
-        if (!leftJustified && !skippedFirst) {
-            skippedFirst = true; // 标准 I2S：WS 变化后第一个时钟位为上一字 LSB，跳过
-            continue;
-        }
-        const int bit = sdCh >= 0 ? bitAt(sdCh, ev.index) : 0;
-        word = (word << 1) | quint32(bit);
-        ++bitPos;
-        if (bitPos >= wordBits) {
-            const quint32 mask = (wordBits >= 32) ? 0xFFFFFFFFu : ((1u << wordBits) - 1u);
-            const quint32 w = word & mask;
-            qint32 signedVal = 0;
-            if (wordBits >= 32) {
-                signedVal = static_cast<qint32>(w);
-            } else if (w & (1u << (wordBits - 1))) {
-                signedVal = static_cast<qint32>(w | ~mask);
-            } else {
-                signedVal = static_cast<qint32>(w);
-            }
-            const int hexDigits = wordBits / 4;
-            DecodedItem it;
-            it.protocol = QStringLiteral("I2S");
-            it.label = label;
-            it.channel = sdCh;
-            it.kind = QStringLiteral("i2s");
-            it.startSample = wordStart;
-            it.endSample = ev.index;
-            it.value = signedVal;
-            it.valid = true;
-            it.text = QStringLiteral("%1 0x%2 (%3)")
-                          .arg(wordChannel ? QStringLiteral("R") : QStringLiteral("L"),
-                               QString::number(w, 16).toUpper().rightJustified(hexDigits, QLatin1Char('0')))
-                          .arg(signedVal);
-            m_items.append(it);
-            haveWord = false;
-        }
-    }
-}
-
-void LogicManager::decodeJtag(int tckCh, int tmsCh, int tdiCh, int tdoCh)
-{
-    auto nextState = [](int s, int tms) -> int {
-        switch (s) {
-        case 0: return tms ? 0 : 1;      // TLR
-        case 1: return tms ? 2 : 1;      // RTI
-        case 2: return tms ? 9 : 3;      // Select-DR
-        case 3: return tms ? 5 : 4;      // Capture-DR
-        case 4: return tms ? 5 : 4;      // Shift-DR
-        case 5: return tms ? 8 : 6;      // Exit1-DR
-        case 6: return tms ? 7 : 6;      // Pause-DR
-        case 7: return tms ? 8 : 4;      // Exit2-DR
-        case 8: return tms ? 2 : 1;      // Update-DR
-        case 9: return tms ? 0 : 10;     // Select-IR
-        case 10: return tms ? 12 : 11;   // Capture-IR
-        case 11: return tms ? 12 : 11;   // Shift-IR
-        case 12: return tms ? 15 : 13;   // Exit1-IR
-        case 13: return tms ? 14 : 13;   // Pause-IR
-        case 14: return tms ? 15 : 11;   // Exit2-IR
-        default: return tms ? 2 : 1;     // Update-IR
-        }
-    };
-    const QString label = QStringLiteral("D%1").arg(tckCh);
-    int state = 0; // Test-Logic-Reset
-    int bitCount = 0;
-    quint64 tdiVal = 0, tdoVal = 0;
-    quint64 startSample = 0;
-    bool shifting = false;
-    for (quint32 e : m_edges[tckCh]) {
-        if (bitAt(tckCh, e) != 1)
-            continue; // 仅在 TCK 上升沿采样
-        const int tms = bitAt(tmsCh, e);
-        if (state == 4 || state == 11) {
-            if (!shifting) {
-                shifting = true;
-                bitCount = 0;
-                tdiVal = 0;
-                tdoVal = 0;
-                startSample = e;
-            }
-            const int tdi = tdiCh >= 0 ? bitAt(tdiCh, e) : 0;
-            const int tdo = tdoCh >= 0 ? bitAt(tdoCh, e) : 0;
-            if (bitCount < 64) {
-                tdiVal |= (quint64(tdi) << bitCount);
-                tdoVal |= (quint64(tdo) << bitCount);
-            }
-            ++bitCount;
-            const int next = nextState(state, tms);
-            if (next != 4 && next != 11) {
-                DecodedItem it;
-                it.protocol = QStringLiteral("JTAG");
-                it.label = label;
-                it.channel = tckCh;
-                it.kind = QStringLiteral("jtag");
-                it.startSample = startSample;
-                it.endSample = e;
-                it.valid = true;
-                const QString tdiHex = QStringLiteral("0x") + QString::number(tdiVal, 16).toUpper();
-                if (state == 11) {
-                    it.value = int(tdiVal & 0xFFFF);
-                    it.text = QStringLiteral("IR 0x%1 (%2 位)")
-                                  .arg(QString::number(tdiVal, 16).toUpper(), QString::number(bitCount));
-                } else {
-                    it.value = int(tdiVal & 0xFFFF);
-                    it.text = QStringLiteral("DR TDI=%1 TDO=%2 (%3 位)")
-                                  .arg(tdiHex,
-                                       QStringLiteral("0x") + QString::number(tdoVal, 16).toUpper(),
-                                       QString::number(bitCount));
-                }
-                m_items.append(it);
-                shifting = false;
-            }
-            state = next;
-            continue;
-        }
-        const int next = nextState(state, tms);
-        if ((next == 4 || next == 11) && state != next) {
-            shifting = false;
-        }
-        state = next;
-    }
-}
-
-void LogicManager::decodeSwd(int clkCh, int ioCh)
-{
-    QVector<int> bits;
-    QVector<quint32> times;
-    for (quint32 e : m_edges[clkCh]) {
-        if (bitAt(clkCh, e) != 1)
-            continue;
-        bits.append(bitAt(ioCh, e));
-        times.append(e);
-    }
-    const QString label = QStringLiteral("D%1").arg(ioCh);
-    int i = 0;
-    while (i + 8 <= bits.size()) {
-        if (bits.at(i) == 1 && bits.at(i + 6) == 0 && bits.at(i + 7) == 1) {
-            const int apndp = bits.at(i + 1);
-            const int rnw = bits.at(i + 2);
-            const int a2 = bits.at(i + 3);
-            const int a3 = bits.at(i + 4);
-            const int parity = bits.at(i + 5);
-            if ((apndp ^ rnw ^ a2 ^ a3) == parity) {
-                const quint64 startSample = times.at(i);
-                int j = i + 8 + 1; // 跳过 8 位请求 + 1 位 turnaround
-                if (j + 3 > bits.size())
-                    break;
-                const int ack = bits.at(j) | (bits.at(j + 1) << 1) | (bits.at(j + 2) << 2);
-                j += 3;
-                QString ackText = QStringLiteral("无应答");
-                if (ack == 1) ackText = QStringLiteral("OK");
-                else if (ack == 2) ackText = QStringLiteral("WAIT");
-                else if (ack == 4) ackText = QStringLiteral("FAULT");
-                quint32 dataVal = 0;
-                bool hasData = false;
-                if (ack == 1) {
-                    if (rnw)
-                        ++j; // 读操作数据前有 1 位 turnaround
-                    if (j + 33 <= bits.size()) {
-                        dataVal = 0;
-                        int ones = 0;
-                        for (int k = 0; k < 32; ++k) {
-                            const int b = bits.at(j + k);
-                            dataVal |= (quint32(b) << k);
-                            ones += b;
-                        }
-                        const int parBit = bits.at(j + 32);
-                        hasData = ((ones + parBit) % 2) == 0;
-                        j += 33;
-                        if (!rnw)
-                            ++j; // 写操作数据后 turnaround
-                    }
-                }
-                DecodedItem it;
-                it.protocol = QStringLiteral("SWD");
-                it.label = label;
-                it.channel = ioCh;
-                it.kind = QStringLiteral("swd");
-                it.startSample = startSample;
-                it.endSample = (j - 1 < times.size() && j > 0) ? times.at(j - 1) : startSample;
-                it.valid = (ack == 1);
-                it.value = int(dataVal & 0xFFFF);
-                QString text = QStringLiteral("SWD %1 %2 A[3:2]=%3 · %4")
-                                   .arg(rnw ? QStringLiteral("读") : QStringLiteral("写"),
-                                        apndp ? QStringLiteral("AP") : QStringLiteral("DP"),
-                                        QString::number((a3 << 1) | a2))
-                                   .arg(ackText);
-                if (ack == 1 && hasData)
-                    text += QStringLiteral(" · 0x") + QString::number(dataVal, 16).toUpper().rightJustified(8, QLatin1Char('0'));
-                it.text = text;
-                m_items.append(it);
-                i = j;
-                continue;
-            }
-        }
-        ++i;
-    }
-}
-
-void LogicManager::decodeDmx(int ch)
-{
-    const double sr = sampleRate();
-    const double bitSamples = sr / 250000.0; // DMX512 固定 250 kbps
-    if (bitSamples < 4.0)
-        return;
-    const double usPerSample = 1e6 / sr;
-    const qint64 n = m_data.size();
-    const auto &edges = m_edges[ch];
-    struct DmxBreak {
-        qint64 start;
-        qint64 end;
-    };
-    QVector<DmxBreak> breaks;
-    for (size_t idx = 0; idx < edges.size();) {
-        const qint64 e = edges.at(idx);
-        if (bitAt(ch, e) != 0) {
-            ++idx;
-            continue;
-        }
-        if (idx + 1 >= edges.size())
-            break;
-        const qint64 r = edges.at(idx + 1);
-        if (bitAt(ch, r) == 1 && double(r - e) * usPerSample >= 80.0)
-            breaks.append({e, r});
-        idx += 2;
-    }
-    if (breaks.isEmpty())
-        return;
-    const QString label = QStringLiteral("D%1").arg(ch);
-    for (int bi = 0; bi < breaks.size(); ++bi) {
-        const qint64 regionEnd = (bi + 1 < breaks.size()) ? breaks.at(bi + 1).start : n;
-        const QVector<SampledUartByte> bytes = sampleUart8N1Bytes(m_data, ch, edges, bitSamples, breaks.at(bi).end, regionEnd);
-        if (bytes.isEmpty())
-            continue;
-        const int startCode = bytes.at(0).value;
-        QStringList slotTexts;
-        const int slotCount = bytes.size() - 1;
-        for (int i = 1; i < bytes.size() && slotTexts.size() < 8; ++i)
-            slotTexts << QStringLiteral("%1").arg(bytes.at(i).value, 2, 16, QLatin1Char('0')).toUpper();
-        DecodedItem it;
-        it.protocol = QStringLiteral("DMX512");
-        it.label = label;
-        it.channel = ch;
-        it.kind = QStringLiteral("dmx");
-        it.startSample = static_cast<quint64>(breaks.at(bi).start);
-        it.endSample = static_cast<quint64>(bytes.last().end);
-        it.value = startCode;
-        it.valid = true;
-        it.text = QStringLiteral("起始码 0x%1 · %2 槽%3")
-                      .arg(QString::number(startCode, 16).toUpper().rightJustified(2, QLatin1Char('0')))
-                      .arg(slotCount)
-                      .arg(slotCount > 0 ? QStringLiteral(": ") + slotTexts.join(QLatin1Char(' ')) + (slotCount > 8 ? QStringLiteral(" …") : QString())
-                                         : QString());
-        m_items.append(it);
-    }
-}
-
-void LogicManager::decodeHdlc(int ch, int baud)
-{
-    const double sr = sampleRate();
-    if (baud <= 0 || sr <= 0.0)
-        return;
-    const double bitSamples = sr / baud;
-    if (bitSamples < 2.0)
-        return;
-    const QVector<SampledUartByte> bytes = sampleUart8N1Bytes(m_data, ch, m_edges[ch], bitSamples);
-    const QString label = QStringLiteral("D%1").arg(ch);
-    bool inFrame = false;
-    bool escape = false;
-    QVector<quint8> frame;
-    qint64 frameStart = 0;
-    qint64 frameEnd = 0;
-    auto crc16 = [](const QVector<quint8> &data, int len) {
-        quint16 crc = 0xFFFF;
-        for (int i = 0; i < len; ++i) {
-            crc ^= data.at(i);
-            for (int k = 0; k < 8; ++k)
-                crc = (crc & 1) ? quint16((crc >> 1) ^ 0x8408) : quint16(crc >> 1);
-        }
-        return crc;
-    };
-    auto flushFrame = [&]() {
-        if (frame.size() < 2) {
-            frame.clear();
-            inFrame = false;
-            escape = false;
-            return;
-        }
-        const bool fcsOk = (crc16(frame, frame.size()) == 0xF0B8);
-        DecodedItem it;
-        it.protocol = QStringLiteral("HDLC/PPP");
-        it.label = label;
-        it.channel = ch;
-        it.kind = QStringLiteral("hdlc");
-        it.startSample = static_cast<quint64>(frameStart);
-        it.endSample = static_cast<quint64>(frameEnd);
-        it.valid = fcsOk;
-        QString text;
-        if (frame.size() >= 4 && frame.at(0) == 0xFF && frame.at(1) == 0x03) {
-            const int proto = (int(frame.at(2)) << 8) | frame.at(3);
-            QString name;
-            switch (proto) {
-            case 0x0021: name = QStringLiteral("IPv4"); break;
-            case 0x0057: name = QStringLiteral("IPv6"); break;
-            case 0xC021: name = QStringLiteral("LCP"); break;
-            case 0x8021: name = QStringLiteral("IPCP"); break;
-            case 0xC023: name = QStringLiteral("PAP"); break;
-            case 0xC223: name = QStringLiteral("CHAP"); break;
-            default: break;
-            }
-            text = QStringLiteral("PPP 协议 0x%1%2 · %3 字节")
-                       .arg(QString::number(proto, 16).toUpper().rightJustified(4, QLatin1Char('0')))
-                       .arg(name.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(name))
-                       .arg(frame.size());
-        } else {
-            text = QStringLiteral("HDLC 地址 0x%1 控制 0x%2 · %3 字节")
-                       .arg(QString::number(frame.at(0), 16).toUpper().rightJustified(2, QLatin1Char('0')))
-                       .arg(QString::number(frame.at(1), 16).toUpper().rightJustified(2, QLatin1Char('0')))
-                       .arg(frame.size());
-        }
-        text += fcsOk ? QStringLiteral(" · FCS OK") : QStringLiteral(" · FCS 错误");
-        it.text = text;
-        m_items.append(it);
-        frame.clear();
-        inFrame = false;
-        escape = false;
-    };
-    for (const SampledUartByte &b : bytes) {
-        const quint8 v = static_cast<quint8>(b.value);
-        if (v == 0x7E) {
-            if (inFrame)
-                flushFrame();
-            inFrame = true;
-            escape = false;
-            frame.clear();
-            frameStart = b.start;
-            continue;
-        }
-        if (!inFrame)
-            continue;
-        if (escape) {
-            frame.append(static_cast<quint8>(v ^ 0x20));
-            escape = false;
-            frameEnd = b.end;
-            continue;
-        }
-        if (v == 0x7D) {
-            escape = true;
-            continue;
-        }
-        frame.append(v);
-        frameEnd = b.end;
-    }
-    if (inFrame) {
-        bool hadEscape = escape;
-        escape = false;
-        if (!hadEscape)
-            flushFrame();
-    }
-}
-
-void LogicManager::decodeMidi(int ch)
-{
-    const double sr = sampleRate();
-    const double bitSamples = sr / 31250.0; // MIDI 固定 31250 bps 8N1
-    if (bitSamples < 2.0)
-        return;
-    const QVector<SampledUartByte> bytes = sampleUart8N1Bytes(m_data, ch, m_edges[ch], bitSamples);
-    const QString label = QStringLiteral("D%1").arg(ch);
-    int status = 0;
-    QVector<int> data;
-    qint64 msgStart = 0;
-    int sysexLen = 0;
-    auto dataLen = [](int st) -> int {
-        const int hi = st & 0xF0;
-        if (hi == 0xC0 || hi == 0xD0) return 1;
-        if (hi >= 0x80 && hi <= 0xE0) return 2;
-        if (st == 0xF1 || st == 0xF3) return 1;
-        if (st == 0xF2) return 2;
-        return 0;
-    };
-    auto emitMsg = [&](int st, const QVector<int> &d, qint64 start, qint64 end) {
-        if (d.size() < dataLen(st))
-            return;
-        const int chn = (st & 0x0F) + 1;
-        QString text;
-        switch (st & 0xF0) {
-        case 0x80: text = QStringLiteral("Note Off ch%1 音 %2 力度 %3").arg(chn).arg(d.at(0)).arg(d.at(1)); break;
-        case 0x90:
-            if (d.at(1) == 0)
-                text = QStringLiteral("Note Off ch%1 音 %2").arg(chn).arg(d.at(0));
-            else
-                text = QStringLiteral("Note On ch%1 音 %2 力度 %3").arg(chn).arg(d.at(0)).arg(d.at(1));
-            break;
-        case 0xA0: text = QStringLiteral("Poly Aftertouch ch%1 音 %2 值 %3").arg(chn).arg(d.at(0)).arg(d.at(1)); break;
-        case 0xB0: text = QStringLiteral("CC ch%1 控制器 %2 = %3").arg(chn).arg(d.at(0)).arg(d.at(1)); break;
-        case 0xC0: text = QStringLiteral("Program Change ch%1 音色 %2").arg(chn).arg(d.at(0)); break;
-        case 0xD0: text = QStringLiteral("Channel Pressure ch%1 值 %2").arg(chn).arg(d.at(0)); break;
-        case 0xE0: text = QStringLiteral("Pitch Bend ch%1 值 %2").arg(chn).arg(d.at(0) | (d.at(1) << 7)); break;
-        default: break;
-        }
-        if (text.isEmpty())
-            return;
-        DecodedItem it;
-        it.protocol = QStringLiteral("MIDI");
-        it.label = label;
-        it.channel = ch;
-        it.kind = QStringLiteral("midi");
-        it.startSample = static_cast<quint64>(start);
-        it.endSample = static_cast<quint64>(end);
-        it.value = st;
-        it.valid = true;
-        it.text = text;
-        m_items.append(it);
-    };
-    for (const SampledUartByte &sb : bytes) {
-        const int b = sb.value;
-        if (b & 0x80) {
-            if (b >= 0xF8) { // 实时消息可插入任意位置
-                DecodedItem it;
-                it.protocol = QStringLiteral("MIDI");
-                it.label = label;
-                it.channel = ch;
-                it.kind = QStringLiteral("midi");
-                it.startSample = static_cast<quint64>(sb.start);
-                it.endSample = static_cast<quint64>(sb.end);
-                it.valid = true;
-                it.text = QStringLiteral("实时消息 0x%1")
-                              .arg(QString::number(b, 16).toUpper().rightJustified(2, QLatin1Char('0')));
-                m_items.append(it);
-                continue;
-            }
-            if (status == 0xF0 && b == 0xF7) {
-                DecodedItem it;
-                it.protocol = QStringLiteral("MIDI");
-                it.label = label;
-                it.channel = ch;
-                it.kind = QStringLiteral("midi");
-                it.startSample = static_cast<quint64>(msgStart);
-                it.endSample = static_cast<quint64>(sb.end);
-                it.valid = true;
-                it.text = QStringLiteral("SysEx · %1 字节").arg(sysexLen);
-                m_items.append(it);
-            }
-            status = b;
-            data.clear();
-            msgStart = sb.start;
-            sysexLen = 0;
-            if (dataLen(status) == 0 && status != 0xF0 && status != 0xF7 && status < 0xF8) {
-                DecodedItem it;
-                it.protocol = QStringLiteral("MIDI");
-                it.label = label;
-                it.channel = ch;
-                it.kind = QStringLiteral("midi");
-                it.startSample = static_cast<quint64>(sb.start);
-                it.endSample = static_cast<quint64>(sb.end);
-                it.valid = true;
-                it.text = QStringLiteral("系统消息 0x%1")
-                              .arg(QString::number(status, 16).toUpper().rightJustified(2, QLatin1Char('0')));
-                m_items.append(it);
-            }
-            continue;
-        }
-        if (status == 0 || status >= 0xF8)
-            continue;
-        if (status == 0xF0) {
-            ++sysexLen;
-            continue;
-        }
-        data.append(b);
-        const int need = dataLen(status);
-        if (need > 0 && data.size() >= need) {
-            emitMsg(status, data, msgStart, sb.end);
-            data.clear();
-        }
-    }
-}
-
-void LogicManager::decodeSmbus(int sdaCh, int sclCh)
-{
-    struct Ev {
-        quint32 index;
-        int type; // 0 = SDA, 1 = SCL
-        int state;
-    };
-    QVector<Ev> events;
-    for (quint32 e : m_edges[sdaCh])
-        events.append({e, 0, bitAt(sdaCh, e)});
-    for (quint32 e : m_edges[sclCh])
-        events.append({e, 1, bitAt(sclCh, e)});
-    std::stable_sort(events.begin(), events.end(), [](const Ev &a, const Ev &b) {
-        if (a.index != b.index)
-            return a.index < b.index;
-        return a.type > b.type;
-    });
-    struct SmbByte {
-        int value;
-        bool ack;
-    };
-    int sda = initialBit(sdaCh) ? 1 : 0;
-    int scl = initialBit(sclCh) ? 1 : 0;
-    bool inTransaction = false;
-    int bitCount = 0;
-    int curByte = 0;
-    quint64 startSample = 0;
-    QVector<SmbByte> bytes;
-    const QString label = QStringLiteral("D%1").arg(sdaCh);
-    for (const Ev &ev : events) {
-        if (ev.type == 0) sda = ev.state; else scl = ev.state;
-        const quint64 idx = ev.index;
-        if (ev.type == 0 && ev.state == 0 && scl == 1) {
-            inTransaction = true;
-            bitCount = 0;
-            curByte = 0;
-            bytes.clear();
-            startSample = idx;
-        } else if (ev.type == 0 && ev.state == 1 && scl == 1) {
-            if (inTransaction) {
-                inTransaction = false;
-                if (!bytes.isEmpty()) {
-                    const int addrByte = bytes.at(0).value;
-                    const int addr7 = addrByte >> 1;
-                    const bool isRead = (addrByte & 1) != 0;
-                    QVector<quint8> payload;
-                    for (int k = 1; k < bytes.size(); ++k)
-                        payload.append(quint8(bytes.at(k).value));
-                    bool pecOk = false;
-                    if (payload.size() >= 1) {
-                        quint8 crc = 0;
-                        auto feed = [&](quint8 v) {
-                            crc ^= v;
-                            for (int i = 0; i < 8; ++i)
-                                crc = (crc & 0x80) ? quint8((crc << 1) ^ 0x07) : quint8(crc << 1);
-                        };
-                        feed(quint8(addrByte));
-                        for (int k = 0; k + 1 < payload.size(); ++k)
-                            feed(payload.at(k));
-                        if (payload.size() >= 2 && crc == payload.last()) {
-                            pecOk = true;
-                            payload.removeLast();
-                        }
-                    }
-                    QStringList dataHex;
-                    for (quint8 v : payload)
-                        dataHex << QStringLiteral("%1").arg(v, 2, 16, QLatin1Char('0')).toUpper();
-                    DecodedItem it;
-                    it.protocol = QStringLiteral("SMBus");
-                    it.label = label;
-                    it.channel = sdaCh;
-                    it.kind = QStringLiteral("smbus");
-                    it.startSample = startSample;
-                    it.endSample = idx;
-                    it.value = addr7;
-                    it.valid = true;
-                    it.text = QStringLiteral("%1 0x%2 · %3 字节%4 · %5")
-                                  .arg(isRead ? QStringLiteral("读") : QStringLiteral("写"),
-                                       QString::number(addr7, 16).toUpper().rightJustified(2, QLatin1Char('0')))
-                                  .arg(payload.size())
-                                  .arg(payload.isEmpty() ? QString() : QStringLiteral(" ") + dataHex.join(QLatin1Char(' ')),
-                                       pecOk ? QStringLiteral("PEC OK") : QStringLiteral("无 PEC"));
-                    m_items.append(it);
-                }
-                bytes.clear();
-            }
-        } else if (ev.type == 1 && ev.state == 1 && inTransaction) {
-            if (bitCount < 8) {
-                curByte = (curByte << 1) | sda;
-                ++bitCount;
-            } else {
-                bytes.append({curByte, sda == 0});
-                bitCount = 0;
-                curByte = 0;
-            }
-        }
-    }
 }
 
 void LogicManager::exportCsv(const QUrl &url)

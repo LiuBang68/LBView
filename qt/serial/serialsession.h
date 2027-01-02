@@ -144,7 +144,6 @@ private slots:
 
 private:
     void processRxBuffer(bool flush);
-    void appendRxLine(const QByteArray &raw);
     void writeText(const QString &text, bool recordHistory);
     void writeBytes(const QByteArray &bytes, const QString &displayText);
     void writeTransferBytes(const QByteArray &bytes);

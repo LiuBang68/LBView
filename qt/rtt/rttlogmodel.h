@@ -39,6 +39,14 @@ public:
     int allCount() const { return m_all.size(); }
     Row allRow(int index) const { return m_all.value(index); }
 
+    // 批量追加（同一批 RTT 数据/离线会话中的多行）：只发一次行插入通知与 countChanged
+    struct PendingRow {
+        int channel = -1;
+        QString time; // 为空时取当前时间
+        QString text;
+        int level = 0;
+    };
+    void appendRows(const QVector<PendingRow> &batch);
     void append(int channel, const QString &text, int level);
     // 带指定时间戳追加（离线会话回放用）
     void appendWithTime(int channel, const QString &time, const QString &text, int level);

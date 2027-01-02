@@ -351,6 +351,8 @@ void SerialSession::onFlushTimeout()
 
 void SerialSession::processRxBuffer(bool flush)
 {
+    // 一次事件里可能解析出多行：攒成一批交给模型，只触发一次视图插入与计数刷新
+    QVector<SerialLogModel::PendingRow> batch;
     int start = 0;
     while (true) {
         const int nl = m_rxRaw.indexOf('\n', start);
@@ -359,8 +361,13 @@ void SerialSession::processRxBuffer(bool flush)
         QByteArray line = m_rxRaw.mid(start, nl - start);
         if (line.endsWith('\r'))
             line.chop(1);
-        if (!line.isEmpty())
-            appendRxLine(line);
+        if (!line.isEmpty()) {
+            SerialLogModel::PendingRow p;
+            p.dir = 0;
+            p.text = decodeBytes(line);
+            p.raw = line;
+            batch.append(p);
+        }
         start = nl + 1;
     }
     if (start > 0)
@@ -371,14 +378,16 @@ void SerialSession::processRxBuffer(bool flush)
         m_rxRaw.clear();
         if (line.endsWith('\r'))
             line.chop(1);
-        if (!line.isEmpty())
-            appendRxLine(line);
+        if (!line.isEmpty()) {
+            SerialLogModel::PendingRow p;
+            p.dir = 0;
+            p.text = decodeBytes(line);
+            p.raw = line;
+            batch.append(p);
+        }
     }
-}
-
-void SerialSession::appendRxLine(const QByteArray &raw)
-{
-    m_model.appendRow(0, raw, decodeBytes(raw));
+    if (!batch.isEmpty())
+        m_model.appendRows(batch);
 }
 
 void SerialSession::writeText(const QString &text, bool recordHistory)

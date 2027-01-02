@@ -1,4 +1,5 @@
 #include <QGuiApplication>
+#include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -21,6 +22,9 @@ int main(int argc, char *argv[])
     QGuiApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("LBView"));
     QCoreApplication::setApplicationName(QStringLiteral("LBView"));
+    QCoreApplication::setApplicationVersion(QStringLiteral(LBVIEW_VERSION));
+    // 窗口/任务栏图标（与 exe 内嵌图标一致）
+    app.setWindowIcon(QIcon(QStringLiteral(":/app.ico")));
     QQuickStyle::setStyle("Basic");
     qmlRegisterType<LogicWaveItem>("LBView.Widgets", 1, 0, "LogicWaveItem");
     qmlRegisterType<PlotView>("LBView.Widgets", 1, 0, "PlotView");
@@ -44,6 +48,7 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("rttManager"), &rttManager);
     engine.rootContext()->setContextProperty(QStringLiteral("freeRtosManager"), &freeRtosManager);
     engine.rootContext()->setContextProperty(QStringLiteral("logicManager"), &logicManager);
+    engine.rootContext()->setContextProperty(QStringLiteral("appVersion"), QCoreApplication::applicationVersion());
     engine.loadFromModule("LBView", "Main");
     if (engine.rootObjects().isEmpty())
         return -1;

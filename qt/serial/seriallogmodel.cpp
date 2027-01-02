@@ -14,26 +14,49 @@ int SerialLogModel::rowCount(const QModelIndex &parent) const
 
 QString SerialLogModel::hexString(const QByteArray &bytes)
 {
+    static const char kHex[] = "0123456789ABCDEF";
+    const int n = bytes.size();
+    if (n <= 0)
+        return QString();
     QString out;
-    out.reserve(bytes.size() * 3);
-    for (int i = 0; i < bytes.size(); ++i) {
-        if (i > 0) out += QLatin1Char(' ');
-        out += QStringLiteral("%1").arg(static_cast<quint8>(bytes.at(i)), 2, 16, QLatin1Char('0')).toUpper();
+    out.resize(n * 3 - 1);
+    QChar *dst = out.data();
+    const char *src = bytes.constData();
+    for (int i = 0; i < n; ++i) {
+        if (i > 0)
+            *dst++ = QLatin1Char(' ');
+        const quint8 b = static_cast<quint8>(src[i]);
+        *dst++ = QLatin1Char(kHex[b >> 4]);
+        *dst++ = QLatin1Char(kHex[b & 0x0F]);
     }
     return out;
 }
 
-QString SerialLogModel::displayPlain(const Row &row) const
+bool SerialLogModel::usesHex(const Row &row) const
 {
-    if (m_hexMode && !row.raw.isEmpty() && (row.dir == 0 || row.dir == 1))
-        return hexString(row.raw);
+    return m_hexMode && !row.raw.isEmpty() && (row.dir == 0 || row.dir == 1);
+}
+
+const QString &SerialLogModel::hexTextFor(const Row &row)
+{
+    if (!row.hexCacheReady) {
+        row.hexCache = hexString(row.raw);
+        row.hexCacheReady = true;
+    }
+    return row.hexCache;
+}
+
+const QString &SerialLogModel::displayPlain(const Row &row) const
+{
+    if (usesHex(row))
+        return hexTextFor(row);
     return row.plain;
 }
 
-QString SerialLogModel::displayText(const Row &row) const
+const QString &SerialLogModel::displayText(const Row &row) const
 {
-    if (m_hexMode && !row.raw.isEmpty() && (row.dir == 0 || row.dir == 1))
-        return hexString(row.raw);
+    if (usesHex(row))
+        return hexTextFor(row);
     return row.plain;
 }
 
@@ -83,7 +106,7 @@ QVariant SerialLogModel::data(const QModelIndex &index, int role) const
         default: return QStringLiteral("SYS");
         }
     case TimeRole:
-        return row.time.toString(QStringLiteral("HH:mm:ss.zzz"));
+        return row.timeText;
     case TextRole:
         return displayText(row);
     case DirTypeRole:
@@ -169,39 +192,85 @@ void SerialLogModel::setHighlightRules(const QVariantList &rules)
     emit highlightChanged();
 }
 
+// 成批淘汰最旧行：只对可见行发删除通知并修正索引，避免整表 reset（高频日志时界面不再整屏重建）
+void SerialLogModel::trimOldestRows(int removeCount)
+{
+    removeCount = qBound(0, removeCount, m_rows.size());
+    if (removeCount <= 0)
+        return;
+    int visRemoved = 0;
+    while (visRemoved < m_visible.size() && m_visible.at(visRemoved) < removeCount)
+        ++visRemoved;
+    if (visRemoved > 0) {
+        beginRemoveRows(QModelIndex(), 0, visRemoved - 1);
+        m_visible.remove(0, visRemoved);
+        for (int &idx : m_visible)
+            idx -= removeCount;
+        m_rows.remove(0, removeCount);
+        endRemoveRows();
+    } else {
+        for (int &idx : m_visible)
+            idx -= removeCount;
+        m_rows.remove(0, removeCount);
+    }
+}
+
 void SerialLogModel::appendRow(int dir, const QByteArray &raw, const QString &text, const QDateTime &time)
 {
-    if (m_rows.size() >= MaxRows) {
-        const int removeCount = qMin(MaxRows / 5, m_rows.size());
-        beginResetModel();
-        m_rows.remove(0, removeCount);
-        m_visible.clear();
-        for (int i = 0; i < m_rows.size(); ++i) {
-            if (matchesFilter(m_rows.at(i)))
-                m_visible.append(i);
-        }
-        endResetModel();
-        emit countChanged();
+    PendingRow p;
+    p.dir = dir;
+    p.raw = raw;
+    p.text = text;
+    p.time = time;
+    appendRows(QVector<PendingRow>{p});
+}
+
+void SerialLogModel::appendRows(const QVector<PendingRow> &batch)
+{
+    if (batch.isEmpty())
+        return;
+
+    // 先构造行（此时 m_rows 尚未变化，matchesFilter 只看行内容与过滤条件）
+    QVector<Row> staged;
+    staged.reserve(batch.size());
+    for (const PendingRow &p : batch) {
+        Row row;
+        row.dir = p.dir;
+        row.time = p.time.isValid() ? p.time : QDateTime::currentDateTime();
+        row.timeText = row.time.toString(QStringLiteral("HH:mm:ss.zzz"));
+        row.raw = p.raw;
+        row.text = p.text;
+        row.plain = AnsiText::stripAnsi(p.text);
+        rebuildRich(row);
+        staged.append(row);
+    }
+    if (staged.size() > MaxRows)
+        staged.remove(0, staged.size() - MaxRows);
+
+    // 淘汰旧行直到能容纳本批（与逐行追加相同的 MaxRows 上限与成批粒度）
+    while (!m_rows.isEmpty() && m_rows.size() + staged.size() > MaxRows) {
+        const int need = m_rows.size() + staged.size() - MaxRows;
+        trimOldestRows(qMin(qMax(MaxRows / 5, need), m_rows.size()));
     }
 
-    Row row;
-    row.dir = dir;
-    row.time = time.isValid() ? time : QDateTime::currentDateTime();
-    row.raw = raw;
-    row.text = text;
-    row.plain = AnsiText::stripAnsi(text);
-    rebuildRich(row);
-
-    // m_rows 保存全部行；只有可见行才通过 m_visible 通知视图插入，
-    // 否则同一次追加会出现两次行插入通知（视图行数与通知不一致会破坏委托模型）。
-    const int rowIdx = m_rows.size();
-    m_rows.append(row);
-    if (matchesFilter(row)) {
-        const int visPos = m_visible.size();
-        beginInsertRows(QModelIndex(), visPos, visPos);
-        m_visible.append(rowIdx);
+    // 匹配过滤的新行在可见列表末尾连续追加，只需一次插入通知
+    QVector<int> visiblePositions;
+    visiblePositions.reserve(staged.size());
+    for (int i = 0; i < staged.size(); ++i) {
+        if (matchesFilter(staged.at(i)))
+            visiblePositions.append(i);
+    }
+    const int rowBase = m_rows.size();
+    const int visStart = m_visible.size();
+    if (!visiblePositions.isEmpty())
+        beginInsertRows(QModelIndex(), visStart, visStart + visiblePositions.size() - 1);
+    m_rows.reserve(rowBase + staged.size());
+    for (const Row &row : staged)
+        m_rows.append(row);
+    for (int pos : visiblePositions)
+        m_visible.append(rowBase + pos);
+    if (!visiblePositions.isEmpty())
         endInsertRows();
-    }
     emit countChanged();
 }
 
@@ -250,7 +319,7 @@ QString SerialLogModel::toPlainText() const
         case 3: dir = QStringLiteral("ERR"); break;
         default: dir = QStringLiteral("SYS"); break;
         }
-        out += QLatin1Char('[') + row.time.toString(QStringLiteral("HH:mm:ss.zzz")) + QLatin1String("] ")
+        out += QLatin1Char('[') + row.timeText + QLatin1String("] ")
              + dir + QStringLiteral("  ") + displayPlain(row) + QLatin1Char('\n');
     }
     return out;

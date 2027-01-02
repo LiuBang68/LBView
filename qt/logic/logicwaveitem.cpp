@@ -28,6 +28,45 @@ QColor withAlpha(QColor c, int alpha)
     return c;
 }
 
+// 绘制用字体/度量只构造一次：paint() 里每帧重复构造 QFont/QFontMetrics 会产生可观的临时开销
+const QFont &fontConsolas(int pixelSize, bool bold = false)
+{
+    static const QFont f10 = [] { QFont f(QStringLiteral("Consolas")); f.setPixelSize(10); return f; }();
+    static const QFont f10b = [] { QFont f(QStringLiteral("Consolas")); f.setPixelSize(10); f.setBold(true); return f; }();
+    static const QFont f11 = [] { QFont f(QStringLiteral("Consolas")); f.setPixelSize(11); return f; }();
+    static const QFont f13b = [] { QFont f(QStringLiteral("Consolas")); f.setPixelSize(13); f.setBold(true); return f; }();
+    if (pixelSize == 10)
+        return bold ? f10b : f10;
+    if (pixelSize == 11)
+        return f11;
+    return f13b;
+}
+
+const QFont &fontYahei(int pixelSize, bool bold = false)
+{
+    static const QFont f10 = [] { QFont f(QStringLiteral("Microsoft YaHei UI")); f.setPixelSize(10); return f; }();
+    static const QFont f11b = [] { QFont f(QStringLiteral("Microsoft YaHei UI")); f.setPixelSize(11); f.setBold(true); return f; }();
+    return (pixelSize == 10 && !bold) ? f10 : f11b;
+}
+
+const QFontMetrics &metricsConsolas10()
+{
+    static const QFontMetrics fm(fontConsolas(10));
+    return fm;
+}
+
+const QFontMetrics &metricsConsolas11()
+{
+    static const QFontMetrics fm(fontConsolas(11));
+    return fm;
+}
+
+const QFontMetrics &metricsYahei10()
+{
+    static const QFontMetrics fm(fontYahei(10));
+    return fm;
+}
+
 // 绘制测量括号（|◄──►| 样式），x0..x1 会被裁剪到 [clipL, clipR]；labelAtRight=false 时标签居中画在上方
 void drawMeasureBracket(QPainter *p, double x0, double x1, double y, double clipL, double clipR,
                         const QString &label, const QColor &lineColor, const QColor &textColor)
@@ -50,11 +89,8 @@ void drawMeasureBracket(QPainter *p, double x0, double x1, double y, double clip
     p->drawPolygon(leftArrow);
     p->drawPolygon(rightArrow);
 
-    QFont f(QStringLiteral("Consolas"));
-    f.setPixelSize(10);
-    p->setFont(f);
-    const QFontMetrics fm(f);
-    const double tw = fm.horizontalAdvance(label);
+    p->setFont(fontConsolas(10));
+    const double tw = metricsConsolas10().horizontalAdvance(label);
     double tx = x1 + 6.0;
     if (tx + tw > clipR - 2.0)
         tx = qMax(clipL + 2.0, x1 - tw - 4.0);
@@ -1300,29 +1336,20 @@ void LogicWaveItem::paint(QPainter *p)
         // 左侧通道色条
         p->fillRect(QRectF(0.0, r.y + 1.0, 4.0, qMax(2.0, r.h - 2.0)), kChannelColors[r.ch]);
 
-        QFont chFont(QStringLiteral("Consolas"));
-        chFont.setPixelSize(13);
-        chFont.setBold(true);
-        p->setFont(chFont);
+        p->setFont(fontConsolas(13, true));
         p->setPen(cTextMain);
         p->drawText(QRectF(14.0, r.y, 30.0, r.h), Qt::AlignVCenter | Qt::AlignLeft, QStringLiteral("D%1").arg(r.ch));
 
         const QString badge = badges.value(r.ch);
         if (!badge.isEmpty()) {
-            QFont bf(QStringLiteral("Microsoft YaHei UI"));
-            bf.setPixelSize(10);
-            p->setFont(bf);
+            p->setFont(fontYahei(10));
             p->setPen(cAccentText);
-            const QFontMetrics fm(bf);
-            const QString elided = fm.elidedText(badge, Qt::ElideRight, int(left - 50.0));
+            const QString elided = metricsYahei10().elidedText(badge, Qt::ElideRight, int(left - 50.0));
             p->drawText(QRectF(46.0, r.y, left - 50.0, r.h), Qt::AlignVCenter | Qt::AlignLeft, elided);
         }
 
         if (triggerCh == r.ch) {
-            QFont tf(QStringLiteral("Microsoft YaHei UI"));
-            tf.setPixelSize(11);
-            tf.setBold(true);
-            p->setFont(tf);
+            p->setFont(fontYahei(11, true));
             p->setPen(cAmber);
             p->drawText(QRectF(left - 24.0, r.y, 18.0, r.h), Qt::AlignVCenter | Qt::AlignHCenter,
                         triggerEdge == 0 ? QStringLiteral("↑") : QStringLiteral("↓"));
@@ -1330,9 +1357,7 @@ void LogicWaveItem::paint(QPainter *p)
     }
 
     // ===== 时间标尺与纵向网格（始终显示，未采集时按当前采样率/采集时间预览） ====
-    QFont rulerFont(QStringLiteral("Consolas"));
-    rulerFont.setPixelSize(10);
-    p->setFont(rulerFont);
+    p->setFont(fontConsolas(10));
 
     const double targetTicks = qMax(2.0, plotW / 110.0);
     const double rawStep = span / targetTicks;
@@ -1364,7 +1389,7 @@ void LogicWaveItem::paint(QPainter *p)
         else
             label = QString::number(t / sr * 1000.0, 'f', 1) + QStringLiteral(" ms");
         p->setPen(cTextMuted);
-        const double tw = QFontMetrics(rulerFont).horizontalAdvance(label);
+        const double tw = metricsConsolas10().horizontalAdvance(label);
         if (x + tw + 8.0 > w - 4.0)
             p->drawText(QPointF(x - tw - 4.0, rulerH - 8.0), label);
         else
@@ -1380,6 +1405,24 @@ void LogicWaveItem::paint(QPainter *p)
     const double samplesPerPx = span / plotW;
     const auto &items = m_logic->items();
 
+    // 解码条目按通道分桶（只扫一次可见范围）：避免每个可见通道行都重扫全部条目，
+    // 连续采集条目很多时省掉 (行数-1) 倍的扫描量
+    QVector<const LogicManager::DecodedItem *> itemsByCh[8];
+    if (!items.isEmpty()) {
+        auto it = std::lower_bound(items.begin(), items.end(), vStart,
+                                   [](const LogicManager::DecodedItem &a, double v) {
+                                       return double(a.endSample) < v;
+                                   });
+        for (; it != items.end() && double(it->startSample) <= vEnd; ++it) {
+            if (it->channel >= 0 && it->channel < 8)
+                itemsByCh[it->channel].append(&(*it));
+        }
+    }
+
+    // 各通道绘线缓冲复用：避免每帧每通道重复分配
+    QVector<QLineF> lines;
+    lines.reserve(plotPixels * 2 + 16);
+
     for (const RowGeom &r : m_rows) {
         const int ch = r.ch;
         const double yHigh = r.yHigh;
@@ -1391,8 +1434,7 @@ void LogicWaveItem::paint(QPainter *p)
         size_t ei = static_cast<size_t>(std::lower_bound(edges.begin(), edges.end(), startSample) - edges.begin());
         bool state = init ^ ((ei & 1u) != 0);
 
-        QVector<QLineF> lines;
-        lines.reserve(plotPixels * 2 + 16);
+        lines.clear();
         for (int px = 0; px < plotPixels; ++px) {
             const double s0 = vStart + px * samplesPerPx;
             const double s1 = s0 + samplesPerPx;
@@ -1400,11 +1442,20 @@ void LogicWaveItem::paint(QPainter *p)
             const double x1 = x0 + 1.0;
             const bool startState = state;
             bool toggled = false;
-            while (ei < edges.size() && double(edges[ei]) < s1) {
-                if (double(edges[ei]) >= s0 - 1e-9)
-                    toggled = true;
-                state = !state;
-                ++ei;
+            if (ei < edges.size() && double(edges[ei]) < s1) {
+                // 当前像素内有边沿：二分一次跨过本像素内所有边沿。
+                // 放大时每像素通常只有 0~1 个边沿，几乎无额外开销；缩到全局时即使有数百万个边沿，
+                // 每个像素也只做一次 log(N) 查找，不再逐边沿扫描。
+                const auto first = edges.begin() + static_cast<qsizetype>(ei);
+                const auto last = std::lower_bound(first, edges.end(), s1,
+                                                   [](quint32 e, double v) { return double(e) < v; });
+                const size_t count = static_cast<size_t>(last - first);
+                // 该像素范围内最后一个边沿落在 [s0, s1) 即说明本像素内发生过跳变
+                //（首个像素可能包含 vStart 之前的边沿，只有落在 s0 之后的才算本像素跳变）
+                toggled = double(edges[ei + count - 1]) >= s0 - 1e-9;
+                if (count & 1u)
+                    state = !state;
+                ei += count;
             }
             if (toggled) {
                 lines.append(QLineF(x0, yHigh, x1, yHigh));
@@ -1420,18 +1471,14 @@ void LogicWaveItem::paint(QPainter *p)
         p->drawLines(lines);
 
         // ===== 协议解码色块 =====
-        if (!items.isEmpty()) {
-            auto it = std::lower_bound(items.begin(), items.end(), vStart,
-                                       [](const LogicManager::DecodedItem &a, double v) {
-                                           return double(a.endSample) < v;
-                                       });
+        const QVector<const LogicManager::DecodedItem *> &chItems = itemsByCh[ch];
+        if (!chItems.isEmpty()) {
             const double boxH = qMin(13.0, qMax(7.0, r.h * 0.28));
             const double boxY = r.y + r.h - boxH - 2.0;
-            for (; it != items.end() && double(it->startSample) <= vEnd; ++it) {
-                if (it->channel != ch)
-                    continue;
-                const double xa = sampleToX(double(it->startSample));
-                const double xb = sampleToX(double(it->endSample));
+            for (const LogicManager::DecodedItem *ip : chItems) {
+                const LogicManager::DecodedItem &item = *ip;
+                const double xa = sampleToX(double(item.startSample));
+                const double xb = sampleToX(double(item.endSample));
                 const double bw = xb - xa;
                 if (bw < 1.5)
                     continue;
@@ -1439,11 +1486,11 @@ void LogicWaveItem::paint(QPainter *p)
                 QColor fill = cAccentSoft;
                 QColor border = cAccentBorder;
                 QColor fg = cAccentText;
-                if (it->protocol == QLatin1String("I2C")) {
+                if (item.protocol == QLatin1String("I2C")) {
                     fill = cGreenSoftBg;
                     border = cGreenSoftBorder;
                     fg = cGreenSoftText;
-                } else if (it->protocol == QLatin1String("SPI")) {
+                } else if (item.protocol == QLatin1String("SPI")) {
                     fill = cPurpleSoftBg;
                     border = withAlpha(cPurpleText, 130);
                     fg = cPurpleText;
@@ -1457,11 +1504,9 @@ void LogicWaveItem::paint(QPainter *p)
                 p->setRenderHint(QPainter::Antialiasing, false);
 
                 if (bw >= 9.0) {
-                    QFont f(QStringLiteral("Consolas"));
-                    f.setPixelSize(10);
-                    p->setFont(f);
+                    p->setFont(fontConsolas(10));
                     p->setPen(fg);
-                    QString label = it->text;
+                    QString label = item.text;
                     if (bw < 16.0 && label.size() > 1)
                         label = label.left(1);
                     p->drawText(box, Qt::AlignCenter, label);
@@ -1529,10 +1574,7 @@ void LogicWaveItem::paint(QPainter *p)
                     p->setPen(Qt::NoPen);
                     p->setBrush(withAlpha(colA, 240));
                     p->drawRoundedRect(tagA, 4, 4);
-                    QFont tf(QStringLiteral("Consolas"));
-                    tf.setPixelSize(10);
-                    tf.setBold(true);
-                    p->setFont(tf);
+                    p->setFont(fontConsolas(10, true));
                     p->setPen(QColor("#0A1120"));
                     p->drawText(tagA, Qt::AlignCenter, QStringLiteral("A"));
                 } else {
@@ -1541,11 +1583,8 @@ void LogicWaveItem::paint(QPainter *p)
                 }
                 // 跟随鼠标的时间提示（显示吸附后的时间）
                 const QString timeTxt = QString::number(snapS / sr * 1000.0, 'f', 3) + QStringLiteral(" ms");
-                QFont tf(QStringLiteral("Consolas"));
-                tf.setPixelSize(10);
-                p->setFont(tf);
-                const QFontMetrics tfm(tf);
-                const double tw = tfm.horizontalAdvance(timeTxt) + 12.0;
+                p->setFont(fontConsolas(10));
+                const double tw = metricsConsolas10().horizontalAdvance(timeTxt) + 12.0;
                 double tx = snapX + 6.0;
                 if (tx + tw > left + plotW - 2.0)
                     tx = snapX - tw - 6.0;
@@ -1571,11 +1610,8 @@ void LogicWaveItem::paint(QPainter *p)
         const QString txt = QStringLiteral("%1 ms · #%2")
                                 .arg(s / sr * 1000.0, 0, 'f', 3)
                                 .arg(qRound64(s));
-        QFont f(QStringLiteral("Consolas"));
-        f.setPixelSize(10);
-        p->setFont(f);
-        const QFontMetrics fm(f);
-        const double tw = fm.horizontalAdvance(txt) + 12.0;
+        p->setFont(fontConsolas(10));
+        const double tw = metricsConsolas10().horizontalAdvance(txt) + 12.0;
         double tx = m_hoverX + 8.0;
         if (tx + tw > w - 4.0)
             tx = m_hoverX - tw - 8.0;
@@ -1662,10 +1698,8 @@ void LogicWaveItem::paint(QPainter *p)
                         wm.nextCycleSamples >= 0.0 ? formatWaveTime(wm.nextCycleSamples / sr) : QStringLiteral("N/A"));
                 }
 
-                QFont cf(QStringLiteral("Consolas"));
-                cf.setPixelSize(11);
-                p->setFont(cf);
-                const QFontMetrics cfm(cf);
+                p->setFont(fontConsolas(11));
+                const QFontMetrics &cfm = metricsConsolas11();
                 double textW = 0.0;
                 for (const QString &ln : lines)
                     textW = qMax(textW, double(cfm.horizontalAdvance(ln)));

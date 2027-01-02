@@ -261,6 +261,14 @@ QString stripAnsi(const QString &input)
 QString toHtml(const QString &input, const QList<AnsiHighlight> &highlights)
 {
     const bool hasAnsi = input.contains(QChar(0x1B));
+    if (!hasAnsi) {
+        // 绝大多数日志行没有 ANSI 转义：跳过分段解析，仅在有高亮规则时才处理
+        if (highlights.isEmpty())
+            return QString();
+        bool matched = false;
+        const QString inner = applyHighlightsToText(input, highlights, matched);
+        return matched ? inner : QString();
+    }
     bool matched = false;
     const QVector<AnsiSegment> segs = parseSegments(input);
     QString out;
@@ -269,8 +277,6 @@ QString toHtml(const QString &input, const QList<AnsiHighlight> &highlights)
         const QString inner = applyHighlightsToText(s.text, highlights, matched);
         out += spanHtml(s, inner);
     }
-    if (!hasAnsi && !matched)
-        return QString();
     return out;
 }
 

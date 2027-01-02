@@ -4,8 +4,9 @@ Qt 6.8.3 + QML + C++20 的嵌入式调试工具（旧 Electron 版保留在 git 
 
 ## 下载
 
-- Windows x64 便携版（解压即用，无需安装 Qt）：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) ｜ [Gitee 发行版](https://gitee.com/Liu-Bang68/LBView_Tool/releases)
-- 源码：[GitHub](https://github.com/LiuBang68/LBView) ｜ [Gitee](https://gitee.com/Liu-Bang68/LBView_Tool)
+- Windows x64 便携版（解压即用，无需安装 Qt）：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) ｜ [Gitee `release/` 目录](https://gitee.com/Liu-Bang68/LBView/tree/main/release)
+- 源码：[GitHub](https://github.com/LiuBang68/LBView) ｜ [Gitee](https://gitee.com/Liu-Bang68/LBView)
+- 源码与发布包都在同一个仓库中：GitHub 用 Releases 托管附件，Gitee 放在仓库的 `release/` 目录
 
 ## 当前进度
 
@@ -21,7 +22,8 @@ Qt 6.8.3 + QML + C++20 的嵌入式调试工具（旧 Electron 版保留在 git 
 - [x] 自定义解码脚本：协议格式选「自定义脚本」后加载 `.js`，脚本定义 `decode(bytes)`（可选 `init()` / `flush()`），返回 `{ summary, rawHex?, ok?, fields:[{ label, value, tone }] }` 或数组，支持跨包状态与助手 `lb.hex/bytes/crc8/crc16/crc32/lrc/u16be/u16le/u32be/u32le`；路径随会话保存（`protocolScriptPath`），报错在左侧状态区显示；示例见 `examples/protocol/sensor_line.js`
 - [x] 协议组帧发送（协议页底部）：自定义帧按当前帧头/长度位置/长度字节数/CRC/帧尾自动组帧；Modbus RTU/ASCII 支持 03/04 读寄存器、06 写单个、16 写多个，自动计算 CRC16/LRC 并实时预览，一键经当前串口发出
 - [x] 多主题：深色·深海 / 暖色·陶土 / 暗色·暖炭 / 浅色·晴空，主题按钮弹窗切换
-- [x] 无边框圆角窗口：四角透明圆角、八方向拖拽缩放、标题栏拖动与双击最大化；右上角状态胶囊跟随当前页面（串口 / RTT / SystemView / 分析仪）显示各自连接状态
+- [x] 无边框圆角窗口：四角透明圆角、八方向拖拽缩放、标题栏拖动与双击最大化；标题栏左侧显示应用图标与版本号；应用图标仿 VOFA+ 风格：透明底 + 蓝宝石渐变（`#28A8FF→#0A74F5→#0054D4→#003CA8`，左上柔和高光）的粗几何字母 L，内角一道 45° 折缝、底横末端斜切，呈折带/折纸质感（16–256 多尺寸 ICO 内嵌到可执行文件，并在标题栏以 `app.png` 显示）；右上角状态胶囊跟随当前页面（串口 / RTT / SystemView / 分析仪）显示各自连接状态
+- [x] 页面按需加载：五个标签页及各自侧栏各自包进 `Loader`，启动时只实例化当前标签页（默认串口页），首次切到其他页时才构建并常驻，后续切换不重建；实测首屏工作集约 171 MB → 145 MB
 - [x] 内侧面板拖拽：左侧配置栏宽度、发送区高度、FreeRTOS 时间轴/任务详情高度、逻辑分析仪解码面板宽度，尺寸自动持久化
 - [x] 设置持久化：主题、窗口位置尺寸、多串口会话配置、显示/发送选项、协议配置、预设指令、发送历史、各页面配置与面板尺寸
 - [x] RTT 打印页：64 位 `JLink_x64.dll` 动态加载、目标芯片选择（默认 STM32F103C8T6）、SWD/JTAG、速度、自动检测/多通道、UTF-8/GBK、搜索范围、连接/断开、暂停、清空、保存日志、下行发送、日志级别着色、演示模式；日志支持 ANSI 彩色渲染；**会话保存 / 离线打开**（`.lbrtt`，保留通道、时间戳、级别与文本，离线状态禁止下行发送）
@@ -51,10 +53,10 @@ LBView/
 │  ├─ protocol/                协议解析：自定义帧 / Modbus RTU / ASCII / 自定义脚本（QJSEngine 插件）、帧列表模型
 │  ├─ plot/                    数据绘图：FireWater/JustFloat/RawData 协议引擎、波形绘制控件 PlotView
 │  ├─ rtt/                     RTT / FreeRTOS：JLink 动态加载、RTT 日志模型与会话、SystemView 解析、FreeRTOS 时间轴
-│  ├─ logic/                   逻辑分析仪：WinUSB 直连（fx2lafwusb）、采集与解码逻辑（logicmanager）、波形自绘控件 LogicWaveItem
+│  ├─ logic/                   逻辑分析仪：WinUSB 直连（fx2lafwusb）、采集逻辑（logicmanager）、增量协议解码引擎（logicdecoders）、解码结果增量模型（logicdecodemodel）、波形自绘控件 LogicWaveItem
 │  ├─ ui/                      界面：Main.qml、App*.qml 通用控件、主题管理 ThemeManager
 │  ├─ cli/cli_main.cpp         命令行无头模式（lbview-cli.exe：监视/解析/XMODEM/YMODEM）
-│  ├─ common/                  chipdatabase.h 芯片预设（默认 STM32F103C8T6，可改 J-Link 型号/主频）
+│  ├─ common/                  chipdatabase.h 芯片预设（默认 STM32F103C8T6，可改 J-Link 型号/主频）、app.ico / app.png / app.rc 应用图标（exe 内嵌 + Qt 资源）
 │  ├─ tests/serial_selftest.cpp  自测（串口回环、协议/脚本、持久化、RTT/SystemView/J-Link、逻辑分析仪、绘图）
 │  └─ build/                   本地构建输出（不提交仓库；构建命令见下文）
 ├─ examples/protocol/          自定义解码脚本示例（sensor_line.js）
@@ -96,7 +98,8 @@ LBView/
   - 采集使用 32 笔并发异步 bulk IN 请求（每笔约 8 ms、最大 64 KB）避免 FX2 小 FIFO 溢出；支持定时、连续、触发采样，停止时可立即中止并返回已收样本。
   - 若 USB 数据流中途中断（设备停止发送，常见于 USB 带宽不足/接触不良），约 0.5 s 无数据后自动结束并保留已收样本，状态栏显示“采集不完整（直连）/ 采集中断（直连）”，CLI 把原因输出到标准错误；不会再无限等待。
   - 直连不可用（设备未绑定 WinUSB）或设置环境变量 `LBVIEW_NO_DIRECT_USB=1` 时，回退到 `tools/sigrok-cli/sigrok-cli.exe`（若存在）；可用 `LBVIEW_SIGROK_CLI` 指定其他路径。调试：`LBVIEW_FX2_FORCE_UPLOAD=1` 强制重传固件，`LBVIEW_FX2_FIRMWARE_DIR` 指定固件目录。
-- 采集性能优化：跳变表构建改为 64 位字并行比较 + `ctz` 位枚举（8 个样本一组、只访问真正跳变的通道），4 MB 随机数据建表+解码约 36 ms；软件预触发等待阶段改为超过 2 倍预触发量才批量裁剪并重建，长等待不再每来一块数据就重建一次。
+- 协议解码为**增量解析**（`logic/logicdecoders.*`）：15 个解码器各自维护边沿游标与未决状态（UART/Modbus 的多字节字符与帧分组、LIN/DMX 的尾部帧、CAN/SWD 的半截事务等会在收尾时处理），连续/触发采集时每次刷新只解析新增的边沿与样本；新条目按 (起始采样点, 解码器序号) 有序并入结果，不再每次全量重扫。`decode()`（切换配置 / 载入数据 / 采集结束）仍做一次完整解析并收尾（flush），结果与分块增量逐条一致。实测 2 MB 连续 UART（23,038 条）：一次性全量解码约 13–14 ms；按 64 KB 分块增量刷新 31 次合计约 32–35 ms（解码累计约 17–22 ms，最慢一块 2 ms、收尾 0 ms），而旧做法每次刷新都全量重扫（末段单次即约 14 ms）。
+- 采集性能优化：跳变表构建改为 64 位字并行比较 + `ctz` 位枚举（8 个样本一组、只访问真正跳变的通道），4 MB 随机数据建表+解码约 30–36 ms；软件预触发等待阶段改为超过 2 倍预触发量才批量裁剪，裁剪时边沿表只做下标整体前移（不再重新扫描保留样本）；连续/触发流的 `dataChanged` 合并到约 30fps、全量解码间隔按数据量自适应；解码结果列表改为增量模型 `LogicDecodeModel`（尾部追加/头部淘汰只发最小行通知，时间与宽度字符串按行懒格式化并缓存），串口日志模型的 HEX 文本与时间字符串缓存到行内（HEX 模式切换/过滤/导出时不再逐行重复格式化）。连续增量解析时解码条目默认最多保留 200,000 条（`LogicManager::setRetainedItemLimit`，超出后成批丢弃最旧约 1/4；全量解码/固定采集不受限），长连续采集的内存与重绘开销有上界；波形控件绘制解码色块前先按通道分桶一次，不再让每个可见通道行各自重扫全部可见条目；串口日志模型 5000 行溢出淘汰改为对可见前缀发 `rowsRemoved` 增量通知（原为整表 reset，高频日志下不再整屏重建委托）；串口 RX 一次事件里解析出的多行通过 `SerialLogModel::appendRows` 整批追加（整批一次 `rowsInserted` + 一次 `countChanged`），RTT 实时数据与 `.lbrtt` 离线会话打开同样走 `RttLogModel::appendRows` 批量追加；SystemView 每次刷新只筛选一次当前可见窗口内的片段（CPU 统计与时间轴快照共用），不再对全部片段扫两遍；逻辑分析仪设备扫描改在后台线程枚举 USB（启动自动扫描/点击“扫描设备”不阻塞界面），开始采集时复用上次扫描到的设备信息、不再重复枚举。采集结束/清空后调用 `compactStorage()` 收缩采样缓冲、跳变表与解码条目的多余容量（`QByteArray`/`QVector` 增长后默认保留峰值容量，长时运行会一直占着比当前数据大得多的内存）；定时采集开始前按“采样率 × 采集时长”预估总量一次性预留缓冲，避免数据增长时反复倍增重分配；波形控件跨通道复用绘线缓冲、PlotView 坐标轴字体/度量只构造一次。界面按需加载：五个标签页的内容区与各自侧栏分别包进 `Loader`（`sourceComponent: Component`，`active` 由首次访问锁存标记 `serialLoaded/protocolLoaded/rttLoaded/freertosLoaded/logicLoaded` 控制），启动时只实例化当前标签页；跨页面访问统一经由根级只读引用（`window.sbSerial / sbProtocol / ... / pgLogic`，各组件根节点以 `property alias c_*` 暴露被外部访问的控件），根级同步函数与 `Connections` 全部加空值保护并在 `Loader.onLoaded` 里补一次同步；实测首屏工作集约 171 MB → 145 MB（私有内存约 168 → 133 MB），窗口出现时间约 0.63–0.66 s。
 - 左侧自上而下：设备状态、显示通道（D0–D7）、采样率（20 kHz–24 MHz）、采集模式（采样时间 / 连续采集 / 触发采样）。连续采集模式最长 64 M 样本缓冲，直至手动停止；触发采样采用**软件预触发**：内部以连续流方式采集并在本地检测所选通道的上升/下降沿，触发点前保留所选比例（预触发 0/25/50/75%，未触发前仅保留最近预触发样本不占内存）样本、触发后采满剩余窗口后自动停止；采集时长沿用采样时间设置，完成后只保留触发窗口内的数据。
 - 协议解码在波形区右键通道行设置：先在“解码格式”下拉框选择 无 / UART / I2C / SPI / 1-Wire / Modbus RTU / CAN / LIN / I2S / JTAG / SWD / DMX512 / SMBus / HDLC/PPP / MIDI，再设置该格式的对应参数（UART：本通道 RX + 波特率 + 帧格式 8N1/8E1/8O1/8N2/7E1/7O1/7N2/5N1 + 字符编码；I2C：SDA/SCL 角色下拉框；SPI：CLK/MOSI/MISO/CS 角色下拉框 + SPI 模式 0–3；1-Wire：本通道作为 DQ 数据线；Modbus RTU：本通道作为总线 RX + 波特率 + 帧格式，按 ≥3.5 字符静默分帧并校验 CRC16；CAN：本通道接 CAN 收发器逻辑电平，选波特率（125k/250k/500k/1M），自动去位填充并校验 CRC-15，输出标准/扩展帧 ID、数据字节与远程帧；LIN：本通道接 LIN 收发器逻辑电平，选波特率，以 Break 分帧并校验 Sync/PID/经典或增强校验和；I2S：WS/BCLK/SD 角色 + 位宽 + 标准/左对齐；JTAG：TCK/TMS/TDI/TDO 角色；SWD：CLK/IO 角色；DMX512：固定 250 kbps、≥80us Break；SMBus：SDA/SCL 角色 + PEC；HDLC/PPP：波特率 + 8N1；MIDI：固定 31250 bps；CAN/LIN 要求采样率至少为波特率的 4 倍，建议 8 倍以上）。
 - 波形区：滚轮缩放、拖动平移、双击自适应时间轴、悬停显示时间与采样点；默认通道行高等于八通道铺满时单通道高度，通道行从顶部到底部铺满无空隙；未采集时时间标尺与网格仍按当前采样率/采集时间显示；标签区拖动只调整该通道行高，双击恢复默认；顶部“自适应”让当前显示的通道铺满波形区。
@@ -132,7 +135,7 @@ LBView/
 qt\build\serial_selftest.exe COM6
 ```
 
-覆盖 84 项：跳变表位并行构建与逐样本结果一致性、4MB 样本载入（建表+解码）耗时基准、RTT 日志追加/过滤/清空、SystemView 单包解析、SystemView 演示事件流、SystemView 会话切换丢弃旧事件、SystemView 任务名回填、SystemView 系统描述与中断名/纯文本描述、RTT 会话保存与离线打开（含离线禁止发送/清空/格式错误提示）、SystemView 会话保存与离线打开（含时间轴快照/清空/格式错误提示）、逻辑分析仪悬停自动测量（方波、30% 占空比高/低电平、首个边沿前、恒定电平、时间/频率格式化）、ANSI 转义解析（去控制序列、SGR 颜色、256 色/真彩色、高亮规则、忽略 CSI/OSC）、日志模型（关键字/方向过滤、ANSI 富文本、高亮规则、HEX 模式、无结果、纯文本导出）、新会话默认 RawData（串口助手、不显示波形区）与旧会话升级默认 RawData（忽略旧 plotProtocol）、引擎选择随会话持久化、JLink_x64.dll 加载与导出函数、逻辑分析仪 UART 解码/1-Wire 解码/搜索/HEX/I2C 解码/UART 帧格式（7E1/8E1）/Modbus RTU 解码/CAN 解码/LIN 解码/I2S 解码/JTAG 解码/SWD 解码/DMX512 解码/SMBus 解码/HDLC/PPP 解码/MIDI 解码/SPI 模式与预触发配置、自定义帧 / Modbus RTU / Modbus ASCII 解析、自定义解码脚本（跨包拼帧解析与加载失败提示）、协议组帧发送（自定义帧、Modbus RTU 03/06/16、Modbus ASCII、参数校验、HEX 原始字节发送）、XMODEM/YMODEM 协议引擎（CRC16 标准向量、33KB XMODEM 含块号回绕回环、YMODEM 文件名/大小回环）、数据绘图协议引擎（FireWater 文本 CSV 解析、JustFloat 二进制浮点解析、RawData 原始字节、通道显示隐藏、帧时间戳单调、绘图 CSV 导出）、串口与主题配置持久化、旧主题标识兼容、端口枚举、打开/关闭、文本收发、字节计数（含换行）、HEX 发送与显示、定时发送、文件发送、GBK 中文回环、清空日志。
+覆盖 99 项：存储回收（清空后采样缓冲/跳变表/条目容量释放、重新载入解码结果与全新实例一致）、日志模型批量追加（串口：整批一次插入通知、过滤后可见行与溢出淘汰正确；RTT：整批一次插入通知、通道过滤与不匹配批次不通知）、日志模型溢出成批淘汰（增量删除通知、不触发整表 reset、首尾行正确）、连续采集解码条目上限（超出后丢弃最旧、保持有序、保留最新结果）、增量解码回放对比（演示数据 UART/Modbus/CAN/LIN/I2C/1-Wire/7E1 与合成波形 HDLC/DMX/SMBus/Modbus/1-Wire/UART-UTF-8/MIDI/I2S/JTAG/SWD/SPI 共 9 组、覆盖 14 种解码格式；按多种块大小分块增量解析并 flush 收尾，与一次性全量解码逐条比对协议/通道/起止采样点/文本/valid/次序）、增量解码性能基准（2MB 连续 UART 分块增量与全量结果一致且单块刷新更快）、跳变表位并行构建与逐样本结果一致性、4MB 样本载入（建表+解码）耗时基准、解码结果模型（首次填充与角色格式、尾部追加只插入新行、相同内容同步无通知、滚动窗口只删头部与追加尾部、采样率变化重算、toVariantList 键兼容旧 decoded()）、预触发滚动裁剪（边沿表前移与重新扫描后缀一致、丢弃 0/全量边界）、日志模型（时间/HEX 缓存与过滤，以及关键字/方向过滤、ANSI 富文本、高亮规则、HEX 模式、无结果、纯文本导出）、RTT 日志追加/过滤/清空、SystemView 单包解析、SystemView 演示事件流、SystemView 会话切换丢弃旧事件、SystemView 任务名回填、SystemView 系统描述与中断名/纯文本描述、RTT 会话保存与离线打开（含离线禁止发送/清空/格式错误提示）、SystemView 会话保存与离线打开（含时间轴快照/清空/格式错误提示）、逻辑分析仪悬停自动测量（方波、30% 占空比高/低电平、首个边沿前、恒定电平、时间/频率格式化）、ANSI 转义解析（去控制序列、SGR 颜色、256 色/真彩色、高亮规则、忽略 CSI/OSC）、日志模型（关键字/方向过滤、ANSI 富文本、高亮规则、HEX 模式、无结果、纯文本导出）、新会话默认 RawData（串口助手、不显示波形区）与旧会话升级默认 RawData（忽略旧 plotProtocol）、引擎选择随会话持久化、JLink_x64.dll 加载与导出函数、逻辑分析仪 UART 解码/1-Wire 解码/搜索/HEX/I2C 解码/UART 帧格式（7E1/8E1）/Modbus RTU 解码/CAN 解码/LIN 解码/I2S 解码/JTAG 解码/SWD 解码/DMX512 解码/SMBus 解码/HDLC/PPP 解码/MIDI 解码/SPI 模式与预触发配置、自定义帧 / Modbus RTU / Modbus ASCII 解析、自定义解码脚本（跨包拼帧解析与加载失败提示）、协议组帧发送（自定义帧、Modbus RTU 03/06/16、Modbus ASCII、参数校验、HEX 原始字节发送）、XMODEM/YMODEM 协议引擎（CRC16 标准向量、33KB XMODEM 含块号回绕回环、YMODEM 文件名/大小回环）、数据绘图协议引擎（FireWater 文本 CSV 解析、JustFloat 二进制浮点解析、RawData 原始字节、通道显示隐藏、帧时间戳单调、绘图 CSV 导出）、串口与主题配置持久化、旧主题标识兼容、端口枚举、打开/关闭、文本收发、字节计数（含换行）、HEX 发送与显示、定时发送、文件发送、GBK 中文回环、清空日志。
 
 真机文件传输测试（需已烧录带 `yrx/xrx/ytx/xtx` 命令的测试固件并接好 USB-TTL）：
 
@@ -224,7 +227,7 @@ windeployqt --release --qmldir . build\LBViewQt.exe
 
 ## 打包发布
 
-便携版压缩包 `LBView-1.1.0-win64.zip` 下载地址：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) ｜ [Gitee 发行版](https://gitee.com/Liu-Bang68/LBView_Tool/releases)（同目录附 `.sha256` 校验文件）。解压后的目录包含：
+便携版压缩包 `LBView-1.2.0-win64.zip` 下载地址：[GitHub Releases](https://github.com/LiuBang68/LBView/releases/latest) ｜ [Gitee `release/` 目录](https://gitee.com/Liu-Bang68/LBView/tree/main/release)（同目录附 `.sha256` 校验文件）。解压后的目录包含：
 
 - `LBViewQt.exe` / `启动 LBView.cmd`：启动图形界面（`启动 LBView.cmd` 等价于 `LBViewQt.exe`）
 - `lbview-cli.exe` / `run-cli.cmd <命令> [选项]`：命令行工具
@@ -233,7 +236,7 @@ windeployqt --release --qmldir . build\LBViewQt.exe
 
 > 自 v1.1.0 起逻辑分析仪改为 WinUSB 直连，Git 仓库与便携包均不再包含 45 MB 的 `tools/sigrok-cli`（需要兜底时可自行把 `sigrok-cli.exe` 放到该目录）。压缩包因此从约 73 MB 缩小到约 46 MB，且不再依赖外部进程。
 
-本地打包步骤（生成 `dist\LBView\` 与 `dist\LBView-1.1.0-win64.zip`）：
+本地打包步骤（生成 `dist\LBView\` 与 `dist\LBView-1.2.0-win64.zip`）：
 
 ```powershell
 windeployqt --release --qmldir D:\Keil5\MDK\LBView\qt --compiler-runtime --no-translations dist\LBView\LBViewQt.exe

@@ -1,20 +1,10 @@
-# 构建输出
-qt/build/
-build/
-dist/
-tmp/
-release/
-
-# IDE / 用户配置
-*.user
-*.user.*
-CMakeLists.txt.user
-.vscode/
-.idea/
-
-# 系统与工具
-.DS_Store
-Thumbs.db
+# 构建输出与本地临时文件
+/qt/build/
+/firmware/LBView_F103_Test/build/
+/tmp/
+/dist/
+/.workbuddy/
 *.obj
 *.o
-*.exe.bak
+*.exe
+*.log

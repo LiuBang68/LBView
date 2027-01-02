@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LBViewQt VERSION 1.1.0 LANGUAGES CXX)
+project(LBViewQt VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,9 +42,20 @@ set(LBVIEW_CORE_SOURCES
     logic/fx2lafwusb.cpp
     logic/logicmeasure.h
     logic/logicmeasure.cpp
+    logic/logicdecodemodel.h
+    logic/logicdecodemodel.cpp
+    logic/logicdecoders.h
+    logic/logicdecoders.cpp
     ui/thememanager.h
     ui/thememanager.cpp
 )
+
+# 应用图标：Windows 下同时嵌入 exe 资源（资源管理器图标）
+if(WIN32)
+    set(LBVIEW_WIN_RC common/app.rc)
+    # 让 rc 目标依赖图标文件：否则改图标后 windres 不会自动重编，exe 里仍是旧图标
+    set_source_files_properties(common/app.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/common/app.ico")
+endif()
 
 qt_add_executable(LBViewQt
     main.cpp
@@ -53,7 +64,16 @@ qt_add_executable(LBViewQt
     plot/plotview.cpp
     logic/logicwaveitem.h
     logic/logicwaveitem.cpp
+    ${LBVIEW_WIN_RC}
 )
+
+# 运行时窗口/任务栏图标（通过 Qt 资源内嵌，便携版无需额外文件）
+qt_add_resources(LBViewQt "appicon"
+    PREFIX "/"
+    BASE common
+    FILES common/app.ico common/app.png
+)
+target_compile_definitions(LBViewQt PRIVATE LBVIEW_VERSION="${PROJECT_VERSION}")
 
 qt_add_qml_module(LBViewQt
     URI LBView

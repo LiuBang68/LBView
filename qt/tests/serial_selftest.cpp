@@ -1317,6 +1317,1033 @@ int main(int argc, char *argv[])
               QStringLiteral("%1 ms，e0=%2 e7=%3").arg(elapsedMs).arg(lm.edges(0).size()).arg(lm.edges(7).size()));
     }
 
+    // ===== 解码结果模型（LogicDecodeModel）增量同步 =====
+    {
+        LogicDecodeModel model;
+        auto mk = [](int i) {
+            LogicDecodeModel::Row r;
+            r.protocol = QStringLiteral("UART");
+            r.label = QStringLiteral("D0");
+            r.data = QStringLiteral("0x%1").arg(i, 2, 16, QLatin1Char('0')).toUpper().replace(QStringLiteral("0X"), QStringLiteral("0x"));
+            r.startSample = i * 100;
+            r.endSample = i * 100 + 80;
+            return r;
+        };
+        int insertCount = 0, removeCount = 0, resetCount = 0;
+        int lastInsFirst = -1, lastInsLast = -1;
+        int lastRemFirst = -1, lastRemLast = -1;
+        QObject::connect(&model, &QAbstractItemModel::rowsInserted, [&](const QModelIndex &, int f, int l) {
+            ++insertCount;
+            lastInsFirst = f;
+            lastInsLast = l;
+        });
+        QObject::connect(&model, &QAbstractItemModel::rowsRemoved, [&](const QModelIndex &, int f, int l) {
+            ++removeCount;
+            lastRemFirst = f;
+            lastRemLast = l;
+        });
+        QObject::connect(&model, &QAbstractItemModel::modelReset, [&] { ++resetCount; });
+
+        QVector<LogicDecodeModel::Row> rows;
+        for (int i = 0; i < 10; ++i)
+            rows.append(mk(i));
+        model.syncFrom(rows, 1000000.0);
+        const QVariant time1 = model.data(model.index(1), LogicDecodeModel::TimeMsRole);
+        const QVariant width1 = model.data(model.index(1), LogicDecodeModel::WidthUsRole);
+        check(QStringLiteral("解码模型：首次填充与角色格式"),
+              model.rowCount() == 10 && insertCount == 1 && removeCount == 0 && resetCount == 0
+                  && time1.toString() == QStringLiteral("0.100")
+                  && width1.toString() == QStringLiteral("80.0")
+                  && model.data(model.index(1), LogicDecodeModel::DataRole).toString() == QStringLiteral("0x01")
+                  && model.data(model.index(1), LogicDecodeModel::ProtocolRole).toString() == QStringLiteral("UART")
+                  && model.data(model.index(1), LogicDecodeModel::StartSampleRole).toULongLong() == 100
+                  && model.data(model.index(1), LogicDecodeModel::EndSampleRole).toULongLong() == 180,
+              QStringLiteral("rows=%1 ins=%2 time=%3 width=%4")
+                  .arg(model.rowCount()).arg(insertCount).arg(time1.toString(), width1.toString()));
+
+        // 尾部追加：只通知新增行
+        for (int i = 10; i < 12; ++i)
+            rows.append(mk(i));
+        model.syncFrom(rows, 1000000.0);
+        check(QStringLiteral("解码模型：尾部追加只插入新行"),
+              model.rowCount() == 12 && insertCount == 2 && removeCount == 0 && resetCount == 0
+                  && lastInsFirst == 10 && lastInsLast == 11,
+              QStringLiteral("rows=%1 ins=%2 [%3,%4]")
+                  .arg(model.rowCount()).arg(insertCount).arg(lastInsFirst).arg(lastInsLast));
+
+        // 相同内容重复同步：不发任何通知
+        model.syncFrom(rows, 1000000.0);
+        check(QStringLiteral("解码模型：相同内容同步无通知"),
+              insertCount == 2 && removeCount == 0 && resetCount == 0, QStringLiteral("ins=%1").arg(insertCount));
+
+        // 超过上限后滚动淘汰：头部删除 + 尾部插入，保持中间不动
+        QVector<LogicDecodeModel::Row> rolled;
+        for (int i = 4; i < 14; ++i)
+            rolled.append(mk(i));
+        model.syncFrom(rolled, 1000000.0);
+        bool contentOk = model.rowCount() == 10;
+        for (int i = 0; i < model.rowCount() && contentOk; ++i) {
+            if (model.data(model.index(i), LogicDecodeModel::DataRole).toString() != rolled.at(i).data)
+                contentOk = false;
+        }
+        check(QStringLiteral("解码模型：滚动窗口只删头部与追加尾部"),
+              contentOk && removeCount == 1 && lastRemFirst == 0 && lastRemLast == 3
+                  && insertCount == 3 && lastInsFirst == 8 && lastInsLast == 9 && resetCount == 0,
+              QStringLiteral("rem=%1 [%2,%3] ins=%4 [%5,%6]")
+                  .arg(removeCount).arg(lastRemFirst).arg(lastRemLast)
+                  .arg(insertCount).arg(lastInsFirst).arg(lastInsLast));
+
+        // 采样率变化：已保留行的时间/宽度按新采样率重算
+        model.syncFrom(rolled, 2000000.0);
+        check(QStringLiteral("解码模型：采样率变化后重算时间宽度"),
+              model.data(model.index(0), LogicDecodeModel::TimeMsRole).toString() == QStringLiteral("0.200")
+                  && model.data(model.index(0), LogicDecodeModel::WidthUsRole).toString() == QStringLiteral("40.0")
+                  && model.rowCount() == 10,
+              model.data(model.index(0), LogicDecodeModel::TimeMsRole).toString() + QStringLiteral(" ms / ")
+                  + model.data(model.index(0), LogicDecodeModel::WidthUsRole).toString() + QStringLiteral(" us"));
+
+        // toVariantList 保持旧 decoded() 的键集合
+        const QVariantList list = model.toVariantList();
+        const QVariantMap firstMap = list.isEmpty() ? QVariantMap() : list.first().toMap();
+        check(QStringLiteral("解码模型：toVariantList 键与旧 decoded() 一致"),
+              list.size() == 10
+                  && firstMap.value(QStringLiteral("protocol")).toString() == QStringLiteral("UART")
+                  && firstMap.value(QStringLiteral("label")).toString() == QStringLiteral("D0")
+                  && firstMap.value(QStringLiteral("timeMs")).toString() == QStringLiteral("0.200")
+                  && firstMap.value(QStringLiteral("widthUs")).toString() == QStringLiteral("40.0")
+                  && firstMap.value(QStringLiteral("data")).toString() == QStringLiteral("0x04")
+                  && firstMap.contains(QStringLiteral("startSample"))
+                  && firstMap.contains(QStringLiteral("endSample")),
+              QStringLiteral("size=%1 keys=%2").arg(list.size()).arg(firstMap.keys().join(QLatin1Char(','))));
+    }
+
+    // ===== 预触发滚动裁剪：边沿表前移与重新载入后缀一致 =====
+    {
+        QByteArray buf(3000, 0);
+        quint32 seed = 0xACE12345u;
+        for (int i = 0; i < buf.size(); ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            buf[i] = static_cast<char>(seed >> 24);
+        }
+        const int drop = 1234;
+        LogicManager full;
+        full.setPersistConfig(false);
+        full.loadRawData(buf);
+        full.trimFrontSamples(drop);
+        LogicManager suffix;
+        suffix.setPersistConfig(false);
+        suffix.loadRawData(buf.mid(drop));
+        bool same = full.sampleCount() == suffix.sampleCount();
+        for (int ch = 0; ch < 8 && same; ++ch) {
+            if (full.initialBit(ch) != suffix.initialBit(ch) || full.edges(ch) != suffix.edges(ch))
+                same = false;
+        }
+        // 丢弃到空、丢弃 0、越界等边界
+        full.trimFrontSamples(0);
+        const bool zeroOk = full.sampleCount() == quint64(buf.size() - drop);
+        full.trimFrontSamples(999999);
+        const bool emptyOk = full.sampleCount() == 0 && full.edges(0).isEmpty()
+                && full.initialBit(0) == false;
+        check(QStringLiteral("预触发裁剪：边沿表前移与重新扫描后缀一致"),
+              same && zeroOk && emptyOk,
+              QStringLiteral("same=%1 zero=%2 empty=%3").arg(same).arg(zeroOk).arg(emptyOk));
+    }
+
+    // ===== 串口日志模型：时间缓存 / HEX 缓存 / 过滤 =====
+    {
+        SerialLogModel m;
+        m.appendRow(0, QByteArray::fromHex("AA5501"), QStringLiteral("xx"));
+        m.appendRow(1, QByteArray::fromHex("0F"), QStringLiteral("yy"));
+        m.appendRow(2, QByteArray(), QStringLiteral("sys line"));
+        const QString t0 = m.data(m.index(0), SerialLogModel::TimeRole).toString();
+        const bool timeOk = t0.size() == 12 && t0.at(2) == QLatin1Char(':') && t0.at(8) == QLatin1Char('.');
+        m.setHexMode(true);
+        const bool hexOk = m.data(m.index(0), SerialLogModel::TextRole).toString() == QStringLiteral("AA 55 01")
+                && m.data(m.index(1), SerialLogModel::TextRole).toString() == QStringLiteral("0F")
+                && m.data(m.index(2), SerialLogModel::TextRole).toString() == QStringLiteral("sys line")
+                && m.data(m.index(2), SerialLogModel::RichTextRole).toString().isEmpty();
+        m.setFilterText(QStringLiteral("55 01"));
+        const bool filterHexOk = m.count() == 1 && m.totalCount() == 3;
+        m.setFilterText(QStringLiteral("sys"));
+        const int filterTextCount = m.count();
+        m.setFilterText(QString());
+        m.setHexMode(false);
+        const bool backOk = m.count() == 3 && m.data(m.index(0), SerialLogModel::TextRole).toString() == QStringLiteral("xx")
+                && m.data(m.index(1), SerialLogModel::TextRole).toString() == QStringLiteral("yy");
+        m.setFilterText(QStringLiteral("yy"));
+        const int filterPlainCount = m.count();
+        m.setFilterText(QString());
+        // redecodeRx 后 HEX 缓存仍对应原始字节（raw 未变）
+        m.setHexMode(true);
+        m.redecodeRx([](const QByteArray &raw) { return QString::fromLatin1(raw.toHex(' ').toUpper()); });
+        const bool redecodeOk = m.data(m.index(0), SerialLogModel::TextRole).toString() == QStringLiteral("AA 55 01");
+        check(QStringLiteral("日志模型：时间/HEX 缓存与过滤"),
+              timeOk && hexOk && filterHexOk && filterTextCount == 1 && backOk
+                  && filterPlainCount == 1 && redecodeOk,
+              QStringLiteral("time=%1 hex=%2 fh=%3 ft=%4 back=%5 fp=%6 rd=%7")
+                  .arg(timeOk).arg(hexOk).arg(filterHexOk).arg(filterTextCount).arg(backOk)
+                  .arg(filterPlainCount).arg(redecodeOk));
+    }
+
+    // ===== 串口日志模型批量追加：整批一次行插入通知 =====
+    {
+        SerialLogModel m;
+        int inserts = 0, removes = 0, counts = 0;
+        QObject::connect(&m, &QAbstractItemModel::rowsInserted, [&](const QModelIndex &, int, int) { ++inserts; });
+        QObject::connect(&m, &QAbstractItemModel::rowsRemoved, [&](const QModelIndex &, int, int) { ++removes; });
+        QObject::connect(&m, &SerialLogModel::countChanged, [&] { ++counts; });
+        m.setFilterText(QStringLiteral("keep"));
+        const int countsBefore = counts;
+        QVector<SerialLogModel::PendingRow> batch;
+        for (int i = 0; i < 6; ++i) {
+            SerialLogModel::PendingRow p;
+            p.dir = 0;
+            p.raw = QByteArray::number(i);
+            p.text = (i % 2 == 0) ? QStringLiteral("keep-%1").arg(i) : QStringLiteral("drop-%1").arg(i);
+            batch.append(p);
+        }
+        m.appendRows(batch);
+        const bool firstOk = m.count() == 3 && m.totalCount() == 6 && inserts == 1 && removes == 0
+                && counts == countsBefore + 1
+                && m.data(m.index(2), SerialLogModel::TextRole).toString() == QStringLiteral("keep-4");
+        // 大批量触发溢出淘汰：整批仍只发一次插入通知
+        m.setFilterText(QString());
+        QVector<SerialLogModel::PendingRow> big;
+        big.reserve(5000);
+        for (int i = 0; i < 5000; ++i) {
+            SerialLogModel::PendingRow p;
+            p.dir = 0;
+            p.text = QStringLiteral("big-%1").arg(i);
+            big.append(p);
+        }
+        const int insBefore = inserts;
+        m.appendRows(big);
+        const bool bigOk = m.totalCount() == 5000 && m.count() == 5000 && inserts == insBefore + 1
+                && removes >= 1
+                && m.data(m.index(0), SerialLogModel::TextRole).toString() == QStringLiteral("big-0")
+                && m.data(m.index(4999), SerialLogModel::TextRole).toString() == QStringLiteral("big-4999");
+        check(QStringLiteral("日志模型：批量追加整批一次插入通知（含过滤与溢出）"), firstOk && bigOk,
+              QStringLiteral("first=%1 big=%2 total=%3 vis=%4 ins=%5 rem=%6")
+                  .arg(firstOk).arg(bigOk).arg(m.totalCount()).arg(m.count()).arg(inserts).arg(removes));
+    }
+
+    // ===== RTT 日志模型批量追加：整批一次行插入通知（含通道过滤） =====
+    {
+        RttLogModel m;
+        int inserts = 0, counts = 0;
+        QObject::connect(&m, &QAbstractItemModel::rowsInserted, [&](const QModelIndex &, int, int) { ++inserts; });
+        QObject::connect(&m, &RttLogModel::countChanged, [&] { ++counts; });
+        QVector<RttLogModel::PendingRow> b;
+        for (int i = 0; i < 4; ++i) {
+            RttLogModel::PendingRow p;
+            p.channel = i % 2;
+            p.time = QStringLiteral("12:00:0%1.000").arg(i);
+            p.text = QStringLiteral("[INFO] line %1").arg(i);
+            p.level = 1;
+            b.append(p);
+        }
+        m.appendRows(b);
+        const bool allOk = m.count() == 4 && m.totalCount() == 4 && inserts == 1 && counts == 1;
+        m.setFilterChannel(1);
+        QVector<RttLogModel::PendingRow> b2;
+        for (int i = 0; i < 3; ++i) {
+            RttLogModel::PendingRow p;
+            p.channel = (i == 1) ? 0 : 1;
+            p.time = QStringLiteral("12:00:1%1.000").arg(i);
+            p.text = QStringLiteral("line %1").arg(i);
+            b2.append(p);
+        }
+        const int insBefore = inserts, cntBefore = counts;
+        m.appendRows(b2);
+        const bool filterOk = m.count() == 4 && m.totalCount() == 7 && inserts == insBefore + 1
+                && counts == cntBefore + 1
+                && m.data(m.index(2), RttLogModel::TextRole).toString() == QStringLiteral("line 0")
+                && m.data(m.index(3), RttLogModel::TextRole).toString() == QStringLiteral("line 2");
+        QVector<RttLogModel::PendingRow> b3;
+        RttLogModel::PendingRow miss;
+        miss.channel = 0;
+        miss.text = QStringLiteral("other");
+        b3.append(miss);
+        m.appendRows(b3);
+        const bool missOk = m.count() == 4 && m.totalCount() == 8 && inserts == insBefore + 1 && counts == cntBefore + 1;
+        check(QStringLiteral("RTT 日志模型：批量追加整批一次插入通知（含通道过滤）"), allOk && filterOk && missOk,
+              QStringLiteral("all=%1 filter=%2 miss=%3 total=%4 vis=%5 ins=%6")
+                  .arg(allOk).arg(filterOk).arg(missOk).arg(m.totalCount()).arg(m.count()).arg(inserts));
+    }
+
+    // ===== 串口日志溢出：成批淘汰旧行使用增量删除通知 =====
+    {
+        SerialLogModel m;
+        int inserts = 0, removes = 0, resets = 0;
+        QObject::connect(&m, &QAbstractItemModel::rowsInserted, [&](const QModelIndex &, int, int) { ++inserts; });
+        QObject::connect(&m, &QAbstractItemModel::rowsRemoved, [&](const QModelIndex &, int, int) { ++removes; });
+        QObject::connect(&m, &QAbstractItemModel::modelReset, [&] { ++resets; });
+        const int total = 5300;
+        for (int i = 0; i < total; ++i)
+            m.appendRow(0, QByteArray(), QStringLiteral("line-%1").arg(i));
+        const QString firstText = m.data(m.index(0), SerialLogModel::TextRole).toString();
+        const QString lastText = m.data(m.index(m.count() - 1), SerialLogModel::TextRole).toString();
+        check(QStringLiteral("日志模型：溢出成批淘汰旧行使用增量删除通知"),
+              m.count() == 4300 && resets == 0 && removes == 1 && inserts == total
+                  && firstText == QStringLiteral("line-1000") && lastText == QStringLiteral("line-5299"),
+              QStringLiteral("count=%1 resets=%2 removes=%3 inserts=%4 first=%5 last=%6")
+                  .arg(m.count()).arg(resets).arg(removes).arg(inserts).arg(firstText, lastText));
+    }
+
+    // ===== 长连续采集保留条目上限：超出后丢弃最旧条目并保持有序与最新结果 =====
+    {
+        auto configure = [](LogicManager &lm) {
+            lm.setSampleRateIndex(6);
+            lm.setSampleMode(0);
+            lm.setUartChannel(0);
+            lm.setUartBaudIndex(4);
+            lm.setUartEncoding(0);
+            lm.setUartFormatIndex(0);
+            lm.setModbusChannel(-1);
+            lm.setCanChannel(-1);
+            lm.setLinChannel(-1);
+            lm.setI2sWs(-1);
+            lm.setI2sBclk(-1);
+            lm.setI2sSd(-1);
+            lm.setJtagTck(-1);
+            lm.setJtagTms(-1);
+            lm.setSwdClk(-1);
+            lm.setSwdIo(-1);
+            lm.setDmxChannel(-1);
+            lm.setHdlcChannel(-1);
+            lm.setMidiChannel(-1);
+            lm.setSmbusSda(-1);
+            lm.setSmbusScl(-1);
+            lm.setOneWireChannel(-1);
+            lm.setI2cSda(-1);
+            lm.setI2cScl(-1);
+            lm.setSpiClk(-1);
+            lm.setSpiMosi(-1);
+            lm.setSpiMiso(-1);
+        };
+        // 20KB 波形 ≈ 230 个 UART 字节（115200 @ 1MHz）
+        QByteArray buf(20000, static_cast<char>(0xFF));
+        {
+            const double bitDur = 1e6 / 115200.0;
+            double pos = 20.0;
+            const QByteArray text = QStringLiteral("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789").toLatin1();
+            int k = 0;
+            while (pos + 10.0 * bitDur < buf.size()) {
+                const int v = static_cast<quint8>(text.at(k % text.size()));
+                ++k;
+                const int start = qRound(pos);
+                const int bl = qMax(1, qRound(bitDur));
+                auto setB = [&](int s, int len, int level) {
+                    for (int i = qMax(0, s); i < qMin(buf.size(), s + len); ++i) {
+                        quint8 cur = static_cast<quint8>(buf.at(i));
+                        if (level) cur |= 1u;
+                        else cur &= quint8(~1u);
+                        buf[i] = static_cast<char>(cur);
+                    }
+                };
+                setB(start, bl, 0);
+                for (int b = 0; b < 8; ++b)
+                    setB(start + qRound((1.0 + b) * bitDur), bl, (v >> b) & 1);
+                setB(start + qRound(9.0 * bitDur), bl, 1);
+                pos += 10.0 * bitDur;
+            }
+        }
+        LogicManager full;
+        full.setPersistConfig(false);
+        configure(full);
+        full.loadRawData(buf);
+        const int fullCount = full.items().size();
+
+        LogicManager lm;
+        lm.setPersistConfig(false);
+        configure(lm);
+        lm.setRetainedItemLimit(50);
+        for (int p = 0; p < buf.size(); p += 4096)
+            lm.appendSamplesIncremental(buf.mid(p, qMin(4096, buf.size() - p)), false);
+        lm.appendSamplesIncremental(QByteArray(), true);
+        const auto &items = lm.items();
+        bool ordered = true;
+        for (int i = 1; i < items.size(); ++i) {
+            if (items.at(i).startSample < items.at(i - 1).startSample)
+                ordered = false;
+        }
+        const bool lastSame = !items.isEmpty() && !full.items().isEmpty()
+            && items.last().startSample == full.items().last().startSample
+            && items.last().endSample == full.items().last().endSample
+            && items.last().text == full.items().last().text;
+        check(QStringLiteral("连续采集解码条目上限：超出后丢弃最旧条目并保留最新结果"),
+              fullCount > 150 && items.size() > 0 && items.size() <= 50 && ordered && lastSame,
+              QStringLiteral("full=%1 retained=%2 ordered=%3 lastSame=%4")
+                  .arg(fullCount).arg(items.size()).arg(ordered).arg(lastSame));
+    }
+
+    // ===== 存储回收：清空后释放采样/跳变表/条目容量，再次载入解码结果一致 =====
+    {
+        LogicManager lm;
+        lm.setPersistConfig(false);
+        lm.setSampleRateIndex(6);
+        lm.setSampleMode(0);
+        lm.setUartChannel(0);
+        lm.setUartBaudIndex(4);
+        lm.setUartEncoding(0);
+        lm.setUartFormatIndex(0);
+        lm.setModbusChannel(-1);
+        lm.setCanChannel(-1);
+        lm.setLinChannel(-1);
+        lm.setI2sWs(-1);
+        lm.setI2sBclk(-1);
+        lm.setI2sSd(-1);
+        lm.setJtagTck(-1);
+        lm.setJtagTms(-1);
+        lm.setSwdClk(-1);
+        lm.setSwdIo(-1);
+        lm.setDmxChannel(-1);
+        lm.setHdlcChannel(-1);
+        lm.setMidiChannel(-1);
+        lm.setSmbusSda(-1);
+        lm.setSmbusScl(-1);
+        lm.setOneWireChannel(-1);
+        lm.setI2cSda(-1);
+        lm.setI2cScl(-1);
+        lm.setSpiClk(-1);
+        lm.setSpiMosi(-1);
+        lm.setSpiMiso(-1);
+
+        // 20KB UART 波形（115200 @ 1MHz）
+        QByteArray small(20000, static_cast<char>(0xFF));
+        {
+            const double bitDur = 1e6 / 115200.0;
+            double pos = 20.0;
+            const QByteArray text = QStringLiteral("LBView-COMPACT-0123456789").toLatin1();
+            int k = 0;
+            while (pos + 10.0 * bitDur < small.size()) {
+                const int v = static_cast<quint8>(text.at(k % text.size()));
+                ++k;
+                const int start = qRound(pos);
+                const int bl = qMax(1, qRound(bitDur));
+                auto setB = [&](int s, int len, int level) {
+                    for (int i = qMax(0, s); i < qMin(small.size(), s + len); ++i) {
+                        quint8 cur = static_cast<quint8>(small.at(i));
+                        if (level) cur |= 1u;
+                        else cur &= quint8(~1u);
+                        small[i] = static_cast<char>(cur);
+                    }
+                };
+                setB(start, bl, 0);
+                for (int b = 0; b < 8; ++b)
+                    setB(start + qRound((1.0 + b) * bitDur), bl, (v >> b) & 1);
+                setB(start + qRound(9.0 * bitDur), bl, 1);
+                pos += 10.0 * bitDur;
+            }
+        }
+        LogicManager fresh;
+        fresh.setPersistConfig(false);
+        fresh.setSampleRateIndex(6);
+        fresh.setSampleMode(0);
+        fresh.setUartChannel(0);
+        fresh.setUartBaudIndex(4);
+        fresh.setUartEncoding(0);
+        fresh.setUartFormatIndex(0);
+        fresh.setModbusChannel(-1);
+        fresh.setCanChannel(-1);
+        fresh.setLinChannel(-1);
+        fresh.setI2sWs(-1);
+        fresh.setI2sBclk(-1);
+        fresh.setI2sSd(-1);
+        fresh.setJtagTck(-1);
+        fresh.setJtagTms(-1);
+        fresh.setSwdClk(-1);
+        fresh.setSwdIo(-1);
+        fresh.setDmxChannel(-1);
+        fresh.setHdlcChannel(-1);
+        fresh.setMidiChannel(-1);
+        fresh.setSmbusSda(-1);
+        fresh.setSmbusScl(-1);
+        fresh.setOneWireChannel(-1);
+        fresh.setI2cSda(-1);
+        fresh.setI2cScl(-1);
+        fresh.setSpiClk(-1);
+        fresh.setSpiMosi(-1);
+        fresh.setSpiMiso(-1);
+        fresh.loadRawData(small);
+
+        // 先塞入 2MB 缓冲（制造大容量），再清空并检查容量回收
+        lm.loadRawData(QByteArray(2 * 1024 * 1024, static_cast<char>(0xFF)));
+        const qint64 peak = lm.storageCapacityBytes();
+        lm.clear();
+        const qint64 afterClear = lm.storageCapacityBytes();
+        lm.loadRawData(small);
+        const auto &a = lm.items();
+        const auto &b = fresh.items();
+        bool same = a.size() == b.size() && !a.isEmpty();
+        for (int i = 0; same && i < a.size(); ++i) {
+            same = a.at(i).startSample == b.at(i).startSample
+                && a.at(i).endSample == b.at(i).endSample
+                && a.at(i).channel == b.at(i).channel
+                && a.at(i).text == b.at(i).text;
+        }
+        check(QStringLiteral("存储回收：清空后释放缓冲容量且重新载入解码一致"),
+              peak >= 2 * 1024 * 1024 && afterClear < 4096
+                  && lm.sampleCount() == quint64(small.size()) && same,
+              QStringLiteral("peak=%1 afterClear=%2 items=%3 same=%4")
+                  .arg(peak).arg(afterClear).arg(a.size()).arg(same));
+    }
+
+    // ===== 增量解码回放对比：分块增量（flush 收尾）与一次性全量解码逐条一致 =====
+    {
+        auto setBits = [](QByteArray &buf, int ch, int start, int len, int level) {
+            const int a = qMax(0, start);
+            const int b = qMin(buf.size(), start + len);
+            for (int i = a; i < b; ++i) {
+                quint8 v = static_cast<quint8>(buf.at(i));
+                if (level) v |= quint8(1u << ch);
+                else v &= quint8(~(1u << ch));
+                buf[i] = static_cast<char>(v);
+            }
+        };
+        auto resetDecode = [](LogicManager &lm) {
+            lm.setSampleRateIndex(6);
+            lm.setSampleMode(0);
+            lm.setUartChannel(-1);
+            lm.setUartFormatIndex(0);
+            lm.setUartEncoding(0);
+            lm.setUartBaudIndex(4);
+            lm.setModbusChannel(-1);
+            lm.setCanChannel(-1);
+            lm.setCanBaudIndex(2);
+            lm.setLinChannel(-1);
+            lm.setI2sWs(-1);
+            lm.setI2sBclk(-1);
+            lm.setI2sSd(-1);
+            lm.setI2sWordIndex(0);
+            lm.setI2sFormatIndex(0);
+            lm.setJtagTck(-1);
+            lm.setJtagTms(-1);
+            lm.setJtagTdi(-1);
+            lm.setJtagTdo(-1);
+            lm.setSwdClk(-1);
+            lm.setSwdIo(-1);
+            lm.setDmxChannel(-1);
+            lm.setHdlcChannel(-1);
+            lm.setMidiChannel(-1);
+            lm.setSmbusSda(-1);
+            lm.setSmbusScl(-1);
+            lm.setOneWireChannel(-1);
+            lm.setI2cSda(-1);
+            lm.setI2cScl(-1);
+            lm.setSpiClk(-1);
+            lm.setSpiMosi(-1);
+            lm.setSpiMiso(-1);
+            lm.setSpiCs(-1);
+            lm.setSpiMode(0);
+        };
+        auto sameItem = [](const LogicManager::DecodedItem &a, const LogicManager::DecodedItem &b) {
+            return a.protocol == b.protocol && a.label == b.label && a.channel == b.channel
+                && a.kind == b.kind && a.startSample == b.startSample && a.endSample == b.endSample
+                && a.value == b.value && a.text == b.text && a.valid == b.valid && a.order == b.order;
+        };
+        struct ReplayCase {
+            QString name;
+            QByteArray raw;
+            int chunk = 64;
+            QString mustContain;
+            std::function<void(LogicManager &)> configure;
+        };
+        auto putUartByte = [&setBits](QByteArray &buf, int ch, double bitDur, double &pos, int value) {
+            const int start = qRound(pos);
+            const int bl = qMax(1, qRound(bitDur));
+            setBits(buf, ch, start, bl, 0);
+            for (int i = 0; i < 8; ++i)
+                setBits(buf, ch, start + qRound((1.0 + i) * bitDur), bl, (value >> i) & 1);
+            setBits(buf, ch, start + qRound(9.0 * bitDur), bl, 1);
+            pos += 10.0 * bitDur;
+        };
+        const double sr = 1e6;
+        QVector<ReplayCase> cases;
+
+        // —— 演示数据（UART/Modbus/CAN/LIN/I2C/1-Wire/7E1）——
+        QByteArray demoRaw;
+        {
+            LogicManager demo;
+            demo.setPersistConfig(false);
+            demo.loadDemoData();
+            demoRaw = demo.rawData();
+        }
+        cases.append({QStringLiteral("演示数据：UART(8N1)+1-Wire（块 777）"), demoRaw, 777,
+                      QStringLiteral("LBView UART #5"),
+                      [&resetDecode](LogicManager &lm) {
+                          resetDecode(lm);
+                          lm.setUartChannel(0);
+                          lm.setUartEncoding(0);
+                          lm.setUartFormatIndex(0);
+                          lm.setOneWireChannel(6);
+                      }});
+        cases.append({QStringLiteral("演示数据：Modbus+CAN+I2C+1-Wire（块 512）"), demoRaw, 512,
+                      QStringLiteral("读保持寄存器"),
+                      [&resetDecode](LogicManager &lm) {
+                          resetDecode(lm);
+                          lm.setModbusChannel(0);
+                          lm.setCanChannel(3);
+                          lm.setCanBaudIndex(0);
+                          lm.setI2cSda(4);
+                          lm.setI2cScl(5);
+                          lm.setOneWireChannel(6);
+                      }});
+        cases.append({QStringLiteral("演示数据：LIN（块 333）"), demoRaw, 333,
+                      QStringLiteral("ID 0x12"),
+                      [&resetDecode](LogicManager &lm) {
+                          resetDecode(lm);
+                          lm.setUartBaudIndex(1); // 19200
+                          lm.setLinChannel(1);
+                      }});
+        cases.append({QStringLiteral("演示数据：UART 7E1（块 251）"), demoRaw, 251,
+                      QStringLiteral("LBView 7E1 OK"),
+                      [&resetDecode](LogicManager &lm) {
+                          resetDecode(lm);
+                          lm.setUartChannel(7);
+                          lm.setUartFormatIndex(4); // 7E1
+                          lm.setUartEncoding(0);
+                      }});
+
+        // —— 串行混合缓冲（空闲高）：HDLC / DMX / SMBus / Modbus / 1-Wire / UART-UTF-8 / MIDI ——
+        QByteArray bus(9000, static_cast<char>(0xFF));
+        {
+            const double bit57600 = sr / 57600.0;
+            // D0: HDLC/PPP（57600）
+            {
+                double pos = 60.0;
+                QVector<int> frame = {0xFF, 0x03, 0x00, 0x21, 'A', 'B'};
+                quint16 crc = 0xFFFF;
+                for (int v : frame) {
+                    crc ^= quint8(v);
+                    for (int k = 0; k < 8; ++k)
+                        crc = (crc & 1) ? quint16((crc >> 1) ^ 0x8408) : quint16(crc >> 1);
+                }
+                const quint16 fcs = quint16(crc ^ 0xFFFF);
+                putUartByte(bus, 0, bit57600, pos, 0x7E);
+                for (int v : frame)
+                    putUartByte(bus, 0, bit57600, pos, v);
+                putUartByte(bus, 0, bit57600, pos, fcs & 0xFF);
+                putUartByte(bus, 0, bit57600, pos, (fcs >> 8) & 0xFF);
+                putUartByte(bus, 0, bit57600, pos, 0x7E);
+            }
+            // D1: DMX512（Break 100 + 起始码 0x00 + 时隙 0x11 0x22）
+            {
+                setBits(bus, 1, 100, 100, 0);
+                int p = 215;
+                auto dmxByte = [&](int v) {
+                    setBits(bus, 1, p, 4, 0);
+                    for (int i = 0; i < 8; ++i)
+                        if (((v >> i) & 1) == 0)
+                            setBits(bus, 1, p + (1 + i) * 4, 4, 0);
+                    p += 40;
+                };
+                dmxByte(0x00);
+                dmxByte(0x11);
+                dmxByte(0x22);
+            }
+            // D2(SDA)/D3(SCL): SMBus 写 0x50 数据 0x11 带 PEC
+            {
+                int pos = 0;
+                auto seg = [&](int sda, int scl, int len) {
+                    setBits(bus, 2, pos, len, sda);
+                    setBits(bus, 3, pos, len, scl);
+                    pos += len;
+                };
+                seg(1, 1, 50);
+                seg(0, 1, 10);
+                auto smbByte = [&](int v) {
+                    for (int i = 7; i >= 0; --i) {
+                        const int bit = (v >> i) & 1;
+                        seg(bit, 0, 8);
+                        seg(bit, 1, 8);
+                    }
+                    seg(0, 0, 8);
+                    seg(0, 1, 8);
+                };
+                auto crc8 = [](quint8 v, quint8 crc) {
+                    crc ^= v;
+                    for (int i = 0; i < 8; ++i)
+                        crc = (crc & 0x80) ? quint8((crc << 1) ^ 0x07) : quint8(crc << 1);
+                    return crc;
+                };
+                const quint8 pec = crc8(0x11, crc8(0xA0, 0));
+                smbByte(0xA0);
+                smbByte(0x11);
+                smbByte(pec);
+                seg(0, 0, 8);
+                seg(0, 1, 8);
+                seg(1, 1, 20);
+            }
+            // D4: Modbus RTU 读保持寄存器请求（57600）
+            {
+                double pos = 260.0;
+                const QByteArray mb = QByteArray::fromHex("0103000000044409");
+                for (char c : mb)
+                    putUartByte(bus, 4, bit57600, pos, static_cast<quint8>(c));
+            }
+            // D5: 1-Wire（Reset/Presence + 0xCC + 0x44）
+            {
+                double pos = 1500.0;
+                auto levelFor = [&](double durUs, int level) {
+                    const int s = qMax(1, qRound(durUs));
+                    setBits(bus, 5, qRound(pos), s, level);
+                    pos += s;
+                };
+                levelFor(500.0, 0);
+                levelFor(30.0, 1);
+                levelFor(120.0, 0);
+                levelFor(30.0, 1);
+                auto slot = [&](int bit) {
+                    const int lowS = qMax(1, qRound(bit ? 6.0 : 65.0));
+                    const int slotS = qMax(lowS + 1, qRound(70.0));
+                    setBits(bus, 5, qRound(pos), lowS, 0);
+                    setBits(bus, 5, qRound(pos) + lowS, slotS - lowS, 1);
+                    pos += slotS;
+                };
+                for (int v : {0xCC, 0x44})
+                    for (int b = 0; b < 8; ++b)
+                        slot((v >> b) & 1);
+            }
+            // D6: UART UTF-8 多字节（57600）
+            {
+                double pos = 200.0;
+                const QByteArray utf8 = QStringLiteral("温度=26.5C\r\n").toUtf8();
+                for (char c : utf8)
+                    putUartByte(bus, 6, bit57600, pos, static_cast<quint8>(c));
+            }
+            // D7: MIDI（31250）
+            {
+                double pos = 100.0;
+                auto midiByte = [&](int v) { putUartByte(bus, 7, 32.0, pos, v); };
+                midiByte(0x90);
+                midiByte(0x3C);
+                midiByte(0x64);
+                midiByte(0x80);
+                midiByte(0x3C);
+                midiByte(0x00);
+            }
+        }
+        auto configureBus = [&resetDecode](LogicManager &lm) {
+            resetDecode(lm);
+            lm.setUartBaudIndex(3); // 57600
+            lm.setHdlcChannel(0);
+            lm.setDmxChannel(1);
+            lm.setSmbusSda(2);
+            lm.setSmbusScl(3);
+            lm.setModbusChannel(4);
+            lm.setOneWireChannel(5);
+            lm.setUartChannel(6);
+            lm.setUartEncoding(0);
+            lm.setUartFormatIndex(0);
+            lm.setMidiChannel(7);
+        };
+        cases.append({QStringLiteral("串行混合：HDLC/DMX/SMBus/Modbus/1-Wire/UART-UTF8/MIDI（块 37）"), bus, 37,
+                      QStringLiteral("温度=26.5C"), configureBus});
+        cases.append({QStringLiteral("串行混合：同上（块 1024）"), bus, 1024,
+                      QStringLiteral("起始码 0x00"), configureBus});
+
+        // —— 19200 混合（空闲高）：LIN×2 / UART-GBK / Modbus ——
+        QByteArray bus2(12000, static_cast<char>(0xFF));
+        {
+            const double bit19200 = sr / 19200.0;
+            auto linFrame = [&](double startPos, int pid, const QVector<int> &data, int checksum) {
+                double pos = startPos;
+                setBits(bus2, 1, qRound(pos), qRound(13.0 * bit19200), 0); // Break
+                pos += 14.0 * bit19200;
+                auto linByte = [&](int v) {
+                    const int st = qRound(pos);
+                    const int bl = qMax(1, qRound(bit19200));
+                    setBits(bus2, 1, st, bl, 0);
+                    for (int i = 0; i < 8; ++i)
+                        setBits(bus2, 1, st + qRound((1.0 + i) * bit19200), bl, (v >> i) & 1);
+                    setBits(bus2, 1, st + qRound(9.0 * bit19200), bl, 1);
+                    pos += 10.0 * bit19200;
+                };
+                linByte(0x55);
+                linByte(pid);
+                for (int v : data)
+                    linByte(v);
+                linByte(checksum);
+            };
+            linFrame(400.0, 0x92, {0x11, 0x22, 0x33, 0x44}, 0xC3);
+            linFrame(5000.0, 0xF4, {0xAA}, 0x55);
+            {
+                double pos = 300.0;
+                const QByteArray gbk = QByteArray::fromHex("CEC2B6C86F6B0D0A"); // 温度ok\r\n
+                for (char c : gbk)
+                    putUartByte(bus2, 2, bit19200, pos, static_cast<quint8>(c));
+            }
+            {
+                double pos = 500.0;
+                const QByteArray mb = QByteArray::fromHex("0103000000044409");
+                for (char c : mb)
+                    putUartByte(bus2, 3, bit19200, pos, static_cast<quint8>(c));
+            }
+        }
+        auto configureBus2 = [&resetDecode](LogicManager &lm) {
+            resetDecode(lm);
+            lm.setUartBaudIndex(1); // 19200
+            lm.setLinChannel(1);
+            lm.setUartChannel(2);
+            lm.setUartEncoding(1); // GBK
+            lm.setUartFormatIndex(0);
+            lm.setModbusChannel(3);
+        };
+        cases.append({QStringLiteral("19200 混合：LIN×2/UART-GBK/Modbus（块 53）"), bus2, 53,
+                      QStringLiteral("温度ok"), configureBus2});
+
+        // —— 线协议 1（空闲低）：I2S(ch0/1/2) + JTAG(ch3/4/5/6) ——
+        QByteArray wire(3000, 0);
+        {
+            setBits(wire, 0, 0, 10, 1);
+            setBits(wire, 0, 10, 140, 0);
+            setBits(wire, 0, 150, 450, 1);
+            for (int rise = 16; rise < 300; rise += 8)
+                setBits(wire, 1, rise, 4, 1);
+            for (int i = 0; i < 16; ++i) {
+                if ((0x1234 >> (15 - i)) & 1)
+                    setBits(wire, 2, 24 + 8 * i - 2, 6, 1);
+                if ((0xFFFF >> (15 - i)) & 1)
+                    setBits(wire, 2, 160 + 8 * i - 2, 6, 1);
+            }
+            int pos = 20;
+            auto jc = [&](int tms, int tdi, int tdo) {
+                setBits(wire, 4, pos - 4, 8, tms);
+                setBits(wire, 5, pos - 4, 8, tdi);
+                setBits(wire, 6, pos - 4, 8, tdo);
+                setBits(wire, 3, pos, 4, 1);
+                pos += 8;
+            };
+            jc(1, 0, 0);
+            jc(0, 0, 0);
+            jc(1, 0, 0);
+            jc(1, 0, 0);
+            jc(0, 0, 0);
+            jc(0, 0, 0);
+            jc(0, 1, 0);
+            jc(0, 0, 0);
+            jc(0, 1, 0);
+            jc(1, 0, 0);
+            jc(1, 0, 0);
+            jc(0, 0, 0);
+            jc(1, 0, 0);
+            jc(0, 0, 0);
+            jc(0, 0, 0);
+            const int tdiBits[8] = {1, 0, 1, 0, 0, 1, 0, 1};
+            const int tdoBits[8] = {0, 0, 1, 1, 1, 1, 0, 0};
+            for (int i = 0; i < 8; ++i)
+                jc(i == 7 ? 1 : 0, tdiBits[i], tdoBits[i]);
+        }
+        auto configureWire = [&resetDecode](LogicManager &lm) {
+            resetDecode(lm);
+            lm.setI2sWs(0);
+            lm.setI2sBclk(1);
+            lm.setI2sSd(2);
+            lm.setI2sWordIndex(0);
+            lm.setI2sFormatIndex(0);
+            lm.setJtagTck(3);
+            lm.setJtagTms(4);
+            lm.setJtagTdi(5);
+            lm.setJtagTdo(6);
+        };
+        cases.append({QStringLiteral("I2S + JTAG（块 113）"), wire, 113,
+                      QStringLiteral("L 0x1234 (4660)"), configureWire});
+
+        // —— 线协议 2：SWD(ch0/1) + SPI(ch2/3/4/5) ——
+        QByteArray wire2(2000, 0);
+        {
+            QVector<int> bits;
+            bits << 1 << 0 << 1 << 0 << 1 << 0 << 0 << 1; // 请求
+            bits << 1;                                     // turnaround
+            bits << 1 << 0 << 0;                           // ACK=OK
+            bits << 1;                                     // 读 turnaround
+            for (int k = 0; k < 32; ++k)
+                bits << int((0x12345678u >> k) & 1u);
+            bits << 1; // 偶校验
+            int pos = 40;
+            for (int bit : bits) {
+                setBits(wire2, 1, pos - 2, 6, bit);
+                setBits(wire2, 0, pos, 4, 1);
+                pos += 8;
+            }
+            setBits(wire2, 2, 0, 2000, 1); // CS 空闲高
+            int p = 400;
+            setBits(wire2, 2, p, 160, 0); // CS 低有效窗口
+            auto spiByte = [&](int mosi, int miso) {
+                for (int b = 7; b >= 0; --b) {
+                    setBits(wire2, 4, p, 4, (mosi >> b) & 1);
+                    setBits(wire2, 5, p, 4, (miso >> b) & 1);
+                    setBits(wire2, 3, p, 4, 1);
+                    p += 4;
+                    setBits(wire2, 3, p, 4, 0);
+                    p += 4;
+                }
+            };
+            spiByte(0x9F, 0x3C);
+            spiByte(0xA5, 0x5A);
+        }
+        auto configureWire2 = [&resetDecode](LogicManager &lm) {
+            resetDecode(lm);
+            lm.setSwdClk(0);
+            lm.setSwdIo(1);
+            lm.setSpiCs(2);
+            lm.setSpiClk(3);
+            lm.setSpiMosi(4);
+            lm.setSpiMiso(5);
+            lm.setSpiMode(0);
+        };
+        cases.append({QStringLiteral("SWD + SPI（块 67）"), wire2, 67,
+                      QStringLiteral("M:0x9F"), configureWire2});
+
+        auto runReplay = [&](const ReplayCase &rc, int chunk) -> bool {
+            LogicManager full;
+            full.setPersistConfig(false);
+            rc.configure(full);
+            full.loadRawData(rc.raw);
+            const QVector<LogicManager::DecodedItem> expected = full.items();
+            if (expected.isEmpty()) {
+                QTextStream(stdout) << "    [DIFF] " << rc.name << " 全量解码无结果\n";
+                return false;
+            }
+            if (!rc.mustContain.isEmpty()) {
+                // 多条协议按起始采样点交错排序，因此按 (协议, 通道) 分组拼接后再匹配
+                QHash<QString, QString> perStream;
+                for (const LogicManager::DecodedItem &it : expected)
+                    perStream[it.protocol + QLatin1Char('/') + it.label] += it.text;
+                bool found = false;
+                for (const QString &s : perStream) {
+                    if (s.contains(rc.mustContain)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    QTextStream(stdout) << "    [DIFF] " << rc.name << " 全量解码缺少期望内容 " << rc.mustContain << "\n";
+                    return false;
+                }
+            }
+            LogicManager inc;
+            inc.setPersistConfig(false);
+            rc.configure(inc);
+            for (int pos = 0; pos < rc.raw.size(); pos += chunk) {
+                const QByteArray part = rc.raw.mid(pos, qMin(chunk, rc.raw.size() - pos));
+                inc.appendSamplesIncremental(part, false);
+            }
+            inc.appendSamplesIncremental(QByteArray(), true);
+            const QVector<LogicManager::DecodedItem> &got = inc.items();
+            if (got.size() != expected.size()) {
+                QTextStream(stdout) << "    [DIFF] " << rc.name << " chunk=" << chunk
+                                    << " 条数 got=" << got.size() << " expected=" << expected.size() << "\n";
+                return false;
+            }
+            for (int i = 0; i < got.size(); ++i) {
+                if (!sameItem(got.at(i), expected.at(i))) {
+                    QTextStream(stdout) << "    [DIFF] " << rc.name << " chunk=" << chunk << " row=" << i
+                                        << " got=[" << got.at(i).protocol << " " << got.at(i).startSample << ".."
+                                        << got.at(i).endSample << " " << got.at(i).text << "] exp=["
+                                        << expected.at(i).protocol << " " << expected.at(i).startSample << ".."
+                                        << expected.at(i).endSample << " " << expected.at(i).text << "]\n";
+                    return false;
+                }
+            }
+            return true;
+        };
+        int replayPassed = 0;
+        for (const ReplayCase &rc : cases) {
+            if (runReplay(rc, rc.chunk))
+                ++replayPassed;
+        }
+        check(QStringLiteral("增量解码回放：分块增量与全量解码逐条一致（覆盖 14 种解码格式）"),
+              replayPassed == cases.size(),
+              QStringLiteral("%1/%2 组通过").arg(replayPassed).arg(cases.size()));
+    }
+
+    // ===== 增量解码性能基准：长连续采集下分块增量刷新 =====
+    {
+        const double sr = 1e6;
+        const int totalSamples = 2 * 1000 * 1000; // 2 s @ 1 MHz
+        QByteArray buf(totalSamples, static_cast<char>(0xFF));
+        {
+            const double bitDur = sr / 115200.0;
+            double pos = 100.0;
+            int k = 0;
+            const QByteArray text = QStringLiteral("sensor=0000 temp=26.5 hum=52.1 voltage=3.31 status=ok\r\n").toLatin1();
+            while (pos + 10.0 * bitDur < totalSamples) {
+                for (char c : text) {
+                    const int start = qRound(pos);
+                    const int bl = qMax(1, qRound(bitDur));
+                    auto setB = [&](int s, int len, int level) {
+                        for (int i = qMax(0, s); i < qMin(buf.size(), s + len); ++i) {
+                            quint8 v = static_cast<quint8>(buf.at(i));
+                            if (level) v |= 1u;
+                            else v &= quint8(~1u);
+                            buf[i] = static_cast<char>(v);
+                        }
+                    };
+                    const int ch = (c == '0') ? char('0' + (k % 10)) : c;
+                    setB(start, bl, 0);
+                    for (int b = 0; b < 8; ++b)
+                        setB(start + qRound((1.0 + b) * bitDur), bl, (quint8(ch) >> b) & 1);
+                    setB(start + qRound(9.0 * bitDur), bl, 1);
+                    pos += 10.0 * bitDur;
+                }
+                ++k;
+            }
+        }
+        auto configure = [](LogicManager &lm) {
+            lm.setSampleRateIndex(6);
+            lm.setSampleMode(0);
+            lm.setUartChannel(0);
+            lm.setUartBaudIndex(4);
+            lm.setUartEncoding(0);
+            lm.setUartFormatIndex(0);
+            lm.setModbusChannel(-1);
+            lm.setOneWireChannel(-1);
+            lm.setI2cSda(-1);
+            lm.setI2cScl(-1);
+        };
+        LogicManager full;
+        full.setPersistConfig(false);
+        configure(full);
+        QElapsedTimer tf;
+        tf.start();
+        full.loadRawData(buf);
+        const qint64 fullMs = tf.elapsed();
+        const int fullItems = full.items().size();
+
+        LogicManager inc;
+        inc.setPersistConfig(false);
+        configure(inc);
+        QElapsedTimer ti;
+        ti.start();
+        qint64 maxStepMs = 0;
+        qint64 sumStepMs = 0;
+        int steps = 0;
+        for (int p = 0; p < buf.size(); p += 65536) {
+            QElapsedTimer ts;
+            ts.start();
+            inc.appendSamplesIncremental(buf.mid(p, qMin(65536, buf.size() - p)), false);
+            const qint64 step = ts.elapsed();
+            maxStepMs = qMax(maxStepMs, step);
+            sumStepMs += step;
+            ++steps;
+        }
+        QElapsedTimer ts;
+        ts.start();
+        inc.appendSamplesIncremental(QByteArray(), true);
+        const qint64 flushMs = ts.elapsed();
+        const qint64 incMs = ti.elapsed();
+        const bool same = inc.items().size() == fullItems && fullItems > 1000;
+        QTextStream(stdout) << "  [BENCH] 2MB 连续 UART（" << fullItems << " 条）：全量解码=" << fullMs
+                            << " ms；" << steps << " 块×64KB 分块增量合计=" << incMs << " ms（解码累计 " << sumStepMs
+                            << " ms，最慢一块 " << maxStepMs << " ms，收尾 flush " << flushMs << " ms）\n";
+        check(QStringLiteral("增量解码：2MB 连续采集分块增量结果与全量一致且单块刷新更快"),
+              same && maxStepMs <= fullMs + 2,
+              QStringLiteral("items=%1/%2 full=%3ms inc=%4ms maxStep=%5ms")
+                  .arg(inc.items().size()).arg(fullItems).arg(fullMs).arg(incMs).arg(maxStepMs));
+    }
+
     // ===== 悬停自动测量（logicmeasure）=====
     {
         const QVector<quint32> edges50 = {100, 300, 500, 700}; // 1MHz 下高 200us / 低 200us

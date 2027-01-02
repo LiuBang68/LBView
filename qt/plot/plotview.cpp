@@ -250,10 +250,14 @@ void PlotView::paint(QPainter *p)
         yMax = yMin + yStep;
     const double yRange = qMax(1e-12, yMax - yMin);
 
-    QFont axisFont(QStringLiteral("Consolas"));
-    axisFont.setPixelSize(10);
+    // 坐标轴字体/度量只构造一次（paint 每帧调用）
+    static const QFont axisFont = [] {
+        QFont f(QStringLiteral("Consolas"));
+        f.setPixelSize(10);
+        return f;
+    }();
+    static const QFontMetrics fm(axisFont);
     p->setFont(axisFont);
-    const QFontMetrics fm(axisFont);
 
     // ===== 网格与刻度 =====
     p->setRenderHint(QPainter::Antialiasing, false);

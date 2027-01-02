@@ -738,10 +738,13 @@ void FreeRtosManager::rebuildSnapshots()
     const bool hasWindowData = winEndCycle > winStartCycle;
     const double windowDur = qMax(1.0, static_cast<double>(hasWindowData ? (winEndCycle - winStartCycle) : 0) * msPerCycle);
 
+    // 只挑出落在当前可见窗口内的片段：既用于本窗口 CPU 统计，也用于时间轴快照，后续不再重复扫描全量片段
+    QVector<const SystemViewParser::Segment *> winSegs;
     QHash<int, double> runMs;
     for (const SystemViewParser::Segment &seg : m_parser.segments()) {
         if (seg.end <= winStartCycle || seg.start >= winEndCycle)
             continue;
+        winSegs.append(&seg);
         const quint64 s = qMax(seg.start, winStartCycle);
         const quint64 e = qMin(seg.end, winEndCycle);
         if (e > s)
@@ -814,9 +817,8 @@ void FreeRtosManager::rebuildSnapshots()
 
     // 时间轴快照（只包含窗口内的片段）
     QHash<int, QVariantList> segsByTask;
-    for (const SystemViewParser::Segment &seg : m_parser.segments()) {
-        if (seg.end <= winStartCycle || seg.start >= winEndCycle)
-            continue;
+    for (const SystemViewParser::Segment *segp : winSegs) {
+        const SystemViewParser::Segment &seg = *segp;
         const quint64 s = qMax(seg.start, winStartCycle);
         const quint64 e = qMin(seg.end, winEndCycle);
         if (e <= s)
